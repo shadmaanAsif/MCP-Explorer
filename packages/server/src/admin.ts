@@ -6,6 +6,7 @@
 //
 //   GET /healthz   "restart me?"          200 as long as the process answers
 //   GET /readyz    "send me traffic?"     200, or 503 with a short reason
+//   GET /metrics   "how is it doing?"     counters and timings as text (12.3, when given a source)
 //
 // Two endpoints because the questions differ. If liveness checked Redis, a Redis
 // outage would make the orchestrator restart every healthy server, which fixes
@@ -18,7 +19,12 @@ import { log } from './log.js';
 /** One thing readiness depends on. `run` rejects when it is not available. */
 export type ReadinessCheck = { name: string; run: () => Promise<unknown> };
 
+/** What GET /metrics serves (12.3). Absent: the route does not exist and answers 404. */
+export type MetricsSource = { contentType: string; render: () => Promise<string> };
+
 export type AdminOptions = {
+  /** Stage 12.3: when set, GET /metrics returns `render()` with this `contentType`. */
+  metrics?: MetricsSource;
   /** True once shutdown has begun: /readyz answers 503 at once (12.5 drains after this). */
   isShuttingDown: () => boolean;
   /** Empty when nothing external is needed, as with the memory session store. */
@@ -101,6 +107,13 @@ export function createAdminApp(options: AdminOptions): Hono {
     return result.ok ? c.json({ status: 'ready' }) : c.json({ status: 'not ready', reason: result.reason }, 503);
   });
 
+  // The counters of this one process, in the text format a Prometheus scraper reads.
+  // A render error is a 500 with no body: the text of a library error is not for callers.
+  const { metrics } = options;
+  if (metrics) {
+    app.get('/metrics', async (c) => c.body(await metrics.render(), 200, { 'Content-Type': metrics.contentType }));
+  }
+
   app.notFound((c) => c.body(null, 404));
   app.onError((error, c) => {
     log.error('admin request failed:', { err: error });
@@ -114,10 +127,13 @@ export function createAdminApp(options: AdminOptions): Hono {
  * line instead of an unhandled error: a server that silently has no health
  * endpoint would look ready to nobody.
  */
-export function startAdminServer(app: Hono, { port, host }: { port: number; host: string }) {
+export function startAdminServer(
+  app: Hono,
+  { port, host, paths = ['/healthz', '/readyz'] }: { port: number; host: string; paths?: string[] }
+) {
   const where = host.includes(':') ? `[${host}]:${port}` : `${host}:${port}`;
   const server = serve({ fetch: app.fetch, port, hostname: host }, () => {
-    log.info(`admin endpoints on http://${where} (/healthz, /readyz)`);
+    log.info(`admin endpoints on http://${where} (${paths.join(', ')})`);
   });
   server.on('error', (error: NodeJS.ErrnoException) => {
     log.error(`Cannot start the admin listener on ${where} (${error.code ?? 'error'}). Check ADMIN_PORT and ADMIN_HOST.`, {

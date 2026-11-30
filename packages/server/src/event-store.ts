@@ -184,11 +184,14 @@ export class ScopedEventStore implements EventStore {
   /**
    * `sessionId` is read on each call: the id only exists once initialize ran.
    * `log` (optional) gets one line per event stored or replayed; off when absent.
+   * `onEvent` (optional) is told about each event stored and each event sent again,
+   * so a counter can follow them without the debug log being on (Stage 12.3).
    */
   constructor(
     private backend: EventBackend,
     private sessionId: () => string | undefined,
-    private log?: (line: string) => void
+    private log?: (line: string) => void,
+    private onEvent?: (kind: 'stored' | 'replayed') => void
   ) {}
 
   private sid(): string {
@@ -202,6 +205,7 @@ export class ScopedEventStore implements EventStore {
     const seq = await this.backend.append(`${sid}~${streamId}`, message);
     const eventId = `${sid}~${streamId}~${seq}`;
     this.log?.(`event stored ${eventId} (${describe(message)})`);
+    this.onEvent?.('stored');
     return eventId;
   }
 
@@ -239,6 +243,7 @@ export class ScopedEventStore implements EventStore {
       await send(eventId, e.message);
       sent += 1;
       this.log?.(`replay sent ${eventId} (${describe(e.message)})`);
+      this.onEvent?.('replayed');
     }
     this.log?.(`replay done: ${sent} event(s) after ${lastEventId}`);
     return streamId;

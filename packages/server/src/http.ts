@@ -7,7 +7,8 @@ import { Hono, type Context } from 'hono';
 import { bearerAuth, type AuthInfo } from './auth/middleware.js';
 import { scopeGuard } from './auth/scopes.js';
 import { resourceMetadataApp } from './auth/resource-metadata.js';
-import { auditToStderr } from './audit.js';
+import { auditToStderr, type AuditSink } from './audit.js';
+import { createMetrics } from './metrics.js';
 import { createServer, type SessionState } from './create-server.js';
 import { getConnInfo } from '@hono/node-server/conninfo';
 import { loadConfigOrExit, MCP_PATH } from './config.js';
@@ -177,6 +178,19 @@ const authInfoOf = (c: Context) => {
 
 const sessions = new Map<string, Session>();
 
+// Stage 12.3: the counters behind GET /metrics on the admin port. They are created
+// even when the admin port is off (a few counters cost nothing), so the hooks below
+// never have to ask whether metrics exist.
+const metrics = createMetrics({ activeSessions: () => sessions.size });
+
+// The audit log already sees every tool call that reaches a handler, so it is also
+// where tool calls are counted. Calls refused by scopeGuard never get here: they are
+// counted as 403 refusals by the request middleware.
+const audit: AuditSink = (event) => {
+  auditToStderr(event);
+  if (event.decision === 'allowed') metrics.toolCall(event.tool, event.outcome ?? 'ok', (event.ms ?? 0) / 1000);
+};
+
 async function buildSession(opts: {
   owner?: string;
   initializeParams: unknown;
@@ -185,7 +199,7 @@ async function buildSession(opts: {
 }): Promise<Session> {
   const { restore } = opts;
   const state: SessionState = restore ? structuredClone(restore.state) : {};
-  const server = createServer(state, auditToStderr);
+  const server = createServer(state, audit);
   // The event store needs this session's id, which exists only after the
   // transport has handled initialize, so it reads it from the transport later.
   let transportRef: WebStandardStreamableHTTPServerTransport | undefined;
@@ -195,7 +209,8 @@ async function buildSession(opts: {
       ? new ScopedEventStore(
           eventBackend,
           () => transportRef?.sessionId,
-          config.eventDebug ? (line) => log.info(line) : undefined
+          config.eventDebug ? (line) => log.info(line) : undefined,
+          (kind) => metrics.streamEvent(kind)
         )
       : undefined,
     // The id only exists once the initialize request is handled, so the
@@ -242,6 +257,7 @@ function rebuildSession(record: SessionRecord): Promise<Session> {
         throw error;
       }
       sessions.set(record.id, session);
+      metrics.sessionRebuilt();
       log.info(`session ${record.id} rebuilt from the store (${sessions.size} active)`, { session: record.id });
       return session;
     })().finally(() => rebuilding.delete(record.id));
@@ -340,8 +356,12 @@ const app = new Hono();
 app.use('*', (c, next) =>
   runWithContext({ req: newRequestId() }, async () => {
     const start = Date.now();
+    const t0 = performance.now();
     await next();
     log.info(`${c.req.method} ${new URL(c.req.url).pathname} ${c.res.status} ${Date.now() - start}ms`);
+    // Stage 12.3: one count per request, whatever the path, with method and status
+    // class as the only labels. The path is not a label: a caller can invent paths.
+    metrics.request(c.req.method, c.res.status, (performance.now() - t0) / 1000);
   })
 );
 
@@ -383,6 +403,7 @@ app.all(MCP_PATH, (c) => (MODE === 'stateful' ? handleStateful(c) : handleStatel
 app.notFound((c) => c.body(null, 404));
 app.onError((error, c) => {
   if (error instanceof StoreUnavailableError) {
+    metrics.storeUnavailable();
     return c.json({ jsonrpc: '2.0', error: { code: -32603, message: 'Session store unavailable, retry shortly' }, id: null }, 503, {
       'Retry-After': '5'
     });
@@ -413,9 +434,10 @@ if (config.adminPort) {
   startAdminServer(
     createAdminApp({
       isShuttingDown: () => shuttingDown,
-      checks: redis ? [{ name: 'session store', run: () => redis.ping() }] : []
+      checks: redis ? [{ name: 'session store', run: () => redis.ping() }] : [],
+      metrics: { contentType: metrics.contentType, render: metrics.render }
     }),
-    { port: config.adminPort, host: config.adminHost }
+    { port: config.adminPort, host: config.adminHost, paths: ['/healthz', '/readyz', '/metrics'] }
   );
 }
 
