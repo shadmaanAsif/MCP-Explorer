@@ -32,6 +32,10 @@ x-server-env: &server-env
   # Stage 12.2: /healthz and /readyz. ADMIN_HOST stays 127.0.0.1: the healthcheck runs
   # inside the container, and nothing else needs to reach this port.
   ADMIN_PORT: "4771"
+  # Stage 12.5: where the weather tools fetch from. The default is the real Open-Meteo; the
+  # drain test points it at a slow stand-in on your Mac to get a call that takes a few seconds:
+  #   OPEN_METEO_URL=http://host.docker.internal:4797 docker compose -f docker/compose.scale.yml up -d --wait
+  OPEN_METEO_URL: ${OPEN_METEO_URL:-https://api.open-meteo.com/v1/forecast}
 
 x-server: &server
   image: node:24.22.2-alpine
@@ -39,6 +43,10 @@ x-server: &server
   volumes:
     - ..:/app:ro
   command: node packages/server/build/http.js
+  # Stage 12.5: how long Docker waits after SIGTERM before it sends SIGKILL. The default is 10 s.
+  # A stop can take SHUTDOWN_GRACE_MS (8 s) + closing the streams (up to 2 s) + the sockets (up to
+  # 1.5 s) + the trace flush (up to 3 s), so 15 s leaves room and the server never gets killed mid-drain.
+  stop_grace_period: 15s
   healthcheck:
     # wget exits 1 on a 503 as well as on a refused connection, so Redis being away makes it unhealthy.
     test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4771/readyz"]

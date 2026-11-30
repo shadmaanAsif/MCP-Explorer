@@ -82,6 +82,8 @@ const schema = z
       .regex(/^[\w.-]{1,64}$/, 'must be 1 to 64 letters, digits, dots, dashes or underscores')
       .default('mcp-explorer-server'),
     OTEL_BSP_SCHEDULE_DELAY: whole.refine((n) => n >= 1, 'must be 1 or more (milliseconds)').default(5000),
+    // Stage 12.5: how long SIGTERM waits for running calls before it cuts them. 0 = do not wait.
+    SHUTDOWN_GRACE_MS: whole.default(8000),
     NODE_ENV: z.string().optional()
   })
   .superRefine((env, ctx) => {
@@ -150,6 +152,8 @@ export type Config = {
   otelServiceName: string;
   /** How long finished spans wait before they are sent in a batch. */
   otelBatchDelayMs: number;
+  /** Stage 12.5: how long a stop signal waits for running calls to finish. 0 = cut them at once. */
+  shutdownGraceMs: number;
 };
 
 export const MCP_PATH = '/mcp';
@@ -195,7 +199,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     adminHost: v.ADMIN_HOST,
     otlpEndpoint: v.OTEL_EXPORTER_OTLP_ENDPOINT,
     otelServiceName: v.OTEL_SERVICE_NAME,
-    otelBatchDelayMs: v.OTEL_BSP_SCHEDULE_DELAY
+    otelBatchDelayMs: v.OTEL_BSP_SCHEDULE_DELAY,
+    shutdownGraceMs: v.SHUTDOWN_GRACE_MS
   };
 }
 

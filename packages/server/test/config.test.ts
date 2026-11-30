@@ -41,8 +41,20 @@ describe('loadConfig (Stage 10.5)', () => {
       adminHost: '127.0.0.1',
       otlpEndpoint: undefined,
       otelServiceName: 'mcp-explorer-server',
-      otelBatchDelayMs: 5000
+      otelBatchDelayMs: 5000,
+      shutdownGraceMs: 8000
     });
+  });
+
+  it('reads and checks the shutdown grace period (Stage 12.5)', () => {
+    expect(loadConfig({ SHUTDOWN_GRACE_MS: '2500' }).shutdownGraceMs).toBe(2500);
+    // 0 is allowed: it means "do not wait for running calls".
+    expect(loadConfig({ SHUTDOWN_GRACE_MS: '0' }).shutdownGraceMs).toBe(0);
+    // An empty value counts as not set, as for every setting.
+    expect(loadConfig({ SHUTDOWN_GRACE_MS: '' }).shutdownGraceMs).toBe(8000);
+    for (const bad of ['-1', '1.5', '8s', 'soon']) {
+      expect(problems({ SHUTDOWN_GRACE_MS: bad })).toEqual(['SHUTDOWN_GRACE_MS: must be a whole number, 0 or more']);
+    }
   });
 
   it('reads and checks the tracing settings (Stage 12.4)', () => {

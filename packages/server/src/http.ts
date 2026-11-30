@@ -25,6 +25,7 @@ import {
 import { adoptStoredState, replayInitialize } from './session-rebuild.js';
 import { configureLog, log, newRequestId, runWithContext, setContext } from './log.js';
 import { createAdminApp, startAdminServer } from './admin.js';
+import { closeConnections, createDrain } from './drain.js';
 import { startTracing, traceRequest } from './tracing.js';
 
 // Stage 10.5: every setting is read and checked once, in config.ts. A bad value
@@ -382,6 +383,35 @@ app.use('*', (c, next) =>
   )
 );
 
+// Stage 12.5: the drain. Every request except the long-lived GET stream is counted until its
+// response body is over, so a stop signal can wait for the calls that are running. After the
+// signal a new request is refused with 503 and `Connection: close`: the server starts no new
+// work, and a refused call can be retried on another instance with nothing lost, whereas a
+// call cut half-way may have done part of its work. It sits inside the request log, so the
+// refusals are logged and counted like any other answer.
+const drain = createDrain();
+app.use('*', async (c, next) => {
+  if (shuttingDown) {
+    return c.json(
+      { jsonrpc: '2.0', error: { code: -32603, message: 'Server is shutting down, retry shortly' }, id: null },
+      503,
+      { 'Retry-After': '1', Connection: 'close' }
+    );
+  }
+  // GET /mcp is the standing stream: it ends when the client or the server ends it, so it is
+  // not a call to wait for. The transports close it at the end of the shutdown.
+  if (c.req.method === 'GET' && new URL(c.req.url).pathname === MCP_PATH) return next();
+  const leave = drain.enter();
+  try {
+    await next();
+  } catch (error) {
+    leave();
+    throw error;
+  }
+  // An answer that streams (progress, then the result) is over only when its last byte is.
+  c.res = afterBody(c.res, leave);
+});
+
 // Public: a client reads this before it has a token (Stage 9.2).
 app.route('/', resourceMetadataApp(MCP_SERVER_URL, ISSUER_URL));
 // Stage 10.2: always on (not behind AUTH_REQUIRED). A foreign Origin is refused
@@ -466,16 +496,52 @@ if (MODE === 'stateful') {
   sweeper.unref();
 }
 
-async function shutdown() {
+// Stage 12.5: stop in this order, so a call that is running is not lost to a restart:
+//   1. say "not ready" (/readyz), and stop listening: a new connection is refused;
+//   2. wait for the requests in flight, up to SHUTDOWN_GRACE_MS;
+//   3. close the sessions' standing streams (a call still running now is cut), then the
+//      sockets that are left;
+//   4. send the spans still waiting, close Redis, and exit: 0 if nothing was cut, else 1.
+// A second signal gives up waiting and exits 1 at once. The session records stay in Redis.
+const GRACE_MS = config.shutdownGraceMs;
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+async function shutdown(signal: string) {
+  if (shuttingDown) {
+    log.warn(`shutdown: ${signal} again, exiting now`);
+    process.exit(1);
+  }
   shuttingDown = true;
+  const started = Date.now();
   if (sweeper) clearInterval(sweeper);
-  httpServer.close();
-  await Promise.all([...sessions.values()].map((s) => s.transport.close()));
+  const listenerClosed = new Promise<void>((resolve) => httpServer.close(() => resolve()));
+  const running = drain.count();
+  log.info(
+    running === 0
+      ? `shutdown: ${signal}, no requests in flight`
+      : `shutdown: ${signal}, waiting up to ${GRACE_MS}ms for ${running} request(s) in flight`
+  );
+  let cut = 0;
+  if (await drain.waitIdle(GRACE_MS)) {
+    if (running > 0) log.info(`shutdown: all requests finished after ${Date.now() - started}ms`);
+  } else {
+    cut = drain.count();
+    log.warn(`shutdown: ${GRACE_MS}ms is up, cutting ${cut} request(s) still running`);
+  }
+  // Closing a session's transport ends its standing stream and cancels a call still running on it.
+  await Promise.race([Promise.all([...sessions.values()].map((s) => s.transport.close())), sleep(2000)]);
+  if (!(await closeConnections(httpServer, listenerClosed, 1500))) log.warn('shutdown: some connections were still open, closed them');
   // Stage 12.4: send the spans still waiting in the batch (within a short budget), so the
-  // last requests before a restart are not lost.
+  // last requests before a restart are not lost. Done last: it includes the drained calls.
   await tracing?.shutdown();
   await redisClient?.quit().catch(() => {});
-  process.exit(0);
+  log.info(`shutdown: done after ${Date.now() - started}ms${cut > 0 ? `, ${cut} request(s) cut` : ''}`);
+  process.exit(cut > 0 ? 1 : 0);
 }
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+  process.on(signal, () => {
+    shutdown(signal).catch((err) => {
+      log.error('shutdown failed:', { err });
+      process.exit(1);
+    });
+  });
+}

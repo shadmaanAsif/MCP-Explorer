@@ -605,6 +605,33 @@ describe('a real server sending spans to a collector', () => {
     expect(collector.spans().some((e) => e.span.traceId === traceId && e.span.name === 'tools/call add')).toBe(true);
   });
 
+  it('a call that finishes during the drain is in the batch sent at the stop (Stage 12.5)', async () => {
+    stub.delayMs = 250; // two places: about 0.5 s
+    try {
+      // A delay of a minute: nothing is sent before the stop, so the span can only arrive from the final flush.
+      const s = await withTracing({ OTEL_BSP_SCHEDULE_DELAY: '60000' });
+      const { headers } = await openSession(s.url);
+      const traceId = traceIdOfNewCall();
+      const places = [
+        { name: 'A', latitude: 1, longitude: 2 },
+        { name: 'B', latitude: 3, longitude: 4 }
+      ];
+      const pending = callTool(s.url, headers, 'get_weather_batch', { locations: places }, { traceparent: `00-${traceId}-${PARENT_SPAN_ID}-01` });
+      await sleep(120); // the call is under way
+
+      s.signal('SIGTERM');
+
+      // The call finishes (the drain waits for it)...
+      const text = await (await pending).text();
+      expect(text).toMatch(/"result":\{"content":\[/);
+      expect((await s.exited).code).toBe(0);
+      // ...and its span was ended before the flush, so the collector has it.
+      expect(collector.spans().some((e) => e.span.traceId === traceId && e.span.name === 'tools/call get_weather_batch')).toBe(true);
+    } finally {
+      stub.delayMs = 0;
+    }
+  });
+
   it('a collector that is down does not break requests, warns (not on every batch), and does not hold the stop', async () => {
     const dead = await freePort(); // nothing listens here
     // A short export timeout, so a failed send is reported within the test (the default is 10 s).

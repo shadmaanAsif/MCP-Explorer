@@ -16,12 +16,14 @@ export type WeatherStub = {
   mode: StubMode;
   hits: number;
   closed: number;
+  /** Stage 12.5: hold every 'ok' answer back this many milliseconds, to make a call slow. */
+  delayMs: number;
   requests: IncomingMessage[];
   close: () => Promise<void>;
 };
 
 export async function startWeatherStub(initial: StubMode = 'ok'): Promise<WeatherStub> {
-  const stub: WeatherStub = { url: '', mode: initial, hits: 0, closed: 0, requests: [], close: async () => {} };
+  const stub: WeatherStub = { url: '', mode: initial, hits: 0, closed: 0, delayMs: 0, requests: [], close: async () => {} };
   const server: Server = createServer((req, res) => {
     stub.hits++;
     stub.requests.push(req);
@@ -29,9 +31,14 @@ export async function startWeatherStub(initial: StubMode = 'ok'): Promise<Weathe
       if (!res.writableEnded) stub.closed++;
     });
     switch (stub.mode) {
-      case 'ok':
-        res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(GOOD_BODY));
+      case 'ok': {
+        const answer = () => {
+          if (!res.destroyed) res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(GOOD_BODY));
+        };
+        if (stub.delayMs > 0) setTimeout(answer, stub.delayMs);
+        else answer();
         return;
+      }
       case '500':
         res.writeHead(500).end();
         return;
