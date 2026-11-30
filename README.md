@@ -36,6 +36,7 @@ MCP-Explorer/
 ├── package.json, pnpm-workspace.yaml, tsconfig.base.json
 ├── docs/
 │   ├── connecting-clients.md      # how to connect Cursor, the Inspector, the CLI, the dashboard
+│   ├── authentication-and-authorization.md  # who is calling and what they may do, here and in an enterprise
 │   ├── branches/                  # one file per numbered branch: what changed and how to try it
 │   └── plans/                     # detailed plan for the next stage
 ├── constitution/                  # longer project guidance, read on demand

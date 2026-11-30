@@ -218,6 +218,8 @@ The CLI and the dashboard print a clear message on `401` that says whether the t
 
 For the full walk-through (three tabs, expected output at each step) and how to use a token from Cursor, the Inspector or Claude Code, see [Stage 9: try it end to end](branches/17-stage-9-authentication.md#try-it-end-to-end).
 
+How the token and scope checks work, with diagrams, and how an enterprise setup differs: [authentication-and-authorization.md](authentication-and-authorization.md).
+
 ## Ports and settings
 
 Each package has its own `.env`, with a committed `.env.example` next to it. Copy the templates once:
