@@ -3,13 +3,16 @@
 // the result, because those can hold paths, locations or file contents.
 // HTTP only: the stdio server has no callers to tell apart.
 
-import { currentContext } from './log.js';
+import { activeTrace, currentContext } from './log.js';
+import { traceToolCall } from './tracing.js';
 
 export type AuditEvent = {
   type: 'audit';
   time: string;
   /** Stage 12.1: the request this call belongs to, to match it with the other log lines. */
   req?: string;
+  /** Stage 12.4: the trace this call ran in, to find its spans. Present only when tracing is on. */
+  trace_id?: string;
   /** The token's `sub`, or null when auth is off. */
   sub: string | null;
   session: string | null;
@@ -34,11 +37,18 @@ export function auditEvent(
   sink: AuditSink = auditToStderr
 ): void {
   const req = currentContext()?.req;
-  sink({ type: 'audit', time: new Date().toISOString(), ...(req ? { req } : {}), ...fields });
+  const traceId = activeTrace()?.trace_id;
+  sink({
+    type: 'audit',
+    time: new Date().toISOString(),
+    ...(req ? { req } : {}),
+    ...(traceId ? { trace_id: traceId } : {}),
+    ...fields
+  });
 }
 
-type ToolExtra = { authInfo?: { clientId?: string }; sessionId?: string };
-type CallRequest = { params?: { name?: unknown } };
+type ToolExtra = { authInfo?: { clientId?: string }; sessionId?: string; requestId?: string | number };
+type CallRequest = { params?: { name?: unknown; _meta?: unknown } };
 type RequestHandler = (request: CallRequest, extra: ToolExtra) => Promise<unknown>;
 
 /**
@@ -53,29 +63,33 @@ export function auditTools(server: { server: { setRequestHandler: unknown } }, s
   const original = (inner.setRequestHandler as (...args: unknown[]) => unknown).bind(inner);
   inner.setRequestHandler = (schema: { shape?: { method?: { value?: string } } }, handler: RequestHandler) => {
     if (schema.shape?.method?.value !== 'tools/call') return original(schema, handler);
-    return original(schema, async (request: CallRequest, extra: ToolExtra) => {
-      const start = Date.now();
-      let outcome: 'ok' | 'error' = 'ok';
-      try {
-        const result = (await handler(request, extra)) as { isError?: boolean } | undefined;
-        if (result?.isError) outcome = 'error';
-        return result;
-      } catch (error) {
-        outcome = 'error';
-        throw error;
-      } finally {
-        auditEvent(
-          {
-            sub: extra?.authInfo?.clientId ?? null,
-            session: extra?.sessionId ?? null,
-            tool: typeof request.params?.name === 'string' ? request.params.name : 'unknown',
-            decision: 'allowed',
-            outcome,
-            ms: Date.now() - start
-          },
-          sink
-        );
-      }
-    });
+    // Stage 12.4: the same wrapper opens the call's trace span, so the audit line is written
+    // inside it and carries the call's trace id. With tracing off this adds one function call.
+    return original(schema, (request: CallRequest, extra: ToolExtra) =>
+      traceToolCall(request, extra, async () => {
+        const start = Date.now();
+        let outcome: 'ok' | 'error' = 'ok';
+        try {
+          const result = (await handler(request, extra)) as { isError?: boolean } | undefined;
+          if (result?.isError) outcome = 'error';
+          return result;
+        } catch (error) {
+          outcome = 'error';
+          throw error;
+        } finally {
+          auditEvent(
+            {
+              sub: extra?.authInfo?.clientId ?? null,
+              session: extra?.sessionId ?? null,
+              tool: typeof request.params?.name === 'string' ? request.params.name : 'unknown',
+              decision: 'allowed',
+              outcome,
+              ms: Date.now() - start
+            },
+            sink
+          );
+        }
+      })
+    );
   };
 }

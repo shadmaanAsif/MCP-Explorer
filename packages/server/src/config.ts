@@ -67,6 +67,21 @@ const schema = z
       .string()
       .regex(/^[\w.:-]{1,253}$/, 'must be a host name or an IP address')
       .default('127.0.0.1'),
+    // Stage 12.4: tracing is off unless an OTLP/HTTP address is given. The standard
+    // OpenTelemetry names are used on purpose, so an operator's existing knowledge applies.
+    OTEL_EXPORTER_OTLP_ENDPOINT: httpUrl
+      .refine(
+        // Checks run one after another even when an earlier one failed, so a value that is
+        // not a URL must not throw here: the check above already reports it.
+        (v) => !URL.canParse(v) || (!new URL(v).username && !new URL(v).password),
+        'must not contain a user name or password (it would end up in log lines; use OTEL_EXPORTER_OTLP_HEADERS)'
+      )
+      .optional(),
+    OTEL_SERVICE_NAME: z
+      .string()
+      .regex(/^[\w.-]{1,64}$/, 'must be 1 to 64 letters, digits, dots, dashes or underscores')
+      .default('mcp-explorer-server'),
+    OTEL_BSP_SCHEDULE_DELAY: whole.refine((n) => n >= 1, 'must be 1 or more (milliseconds)').default(5000),
     NODE_ENV: z.string().optional()
   })
   .superRefine((env, ctx) => {
@@ -129,6 +144,12 @@ export type Config = {
   adminPort?: number;
   /** Where the admin listener binds. Default 127.0.0.1, so only this machine can reach it. */
   adminHost: string;
+  /** Stage 12.4: where traces are sent (OTLP over HTTP). Undefined = tracing is off and no SDK is created. */
+  otlpEndpoint?: string;
+  /** The `service.name` that traces carry. */
+  otelServiceName: string;
+  /** How long finished spans wait before they are sent in a batch. */
+  otelBatchDelayMs: number;
 };
 
 export const MCP_PATH = '/mcp';
@@ -171,7 +192,10 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     logLevel: v.LOG_LEVEL,
     instanceId: v.INSTANCE_ID,
     adminPort: v.ADMIN_PORT,
-    adminHost: v.ADMIN_HOST
+    adminHost: v.ADMIN_HOST,
+    otlpEndpoint: v.OTEL_EXPORTER_OTLP_ENDPOINT,
+    otelServiceName: v.OTEL_SERVICE_NAME,
+    otelBatchDelayMs: v.OTEL_BSP_SCHEDULE_DELAY
   };
 }
 

@@ -25,12 +25,21 @@ import {
 import { adoptStoredState, replayInitialize } from './session-rebuild.js';
 import { configureLog, log, newRequestId, runWithContext, setContext } from './log.js';
 import { createAdminApp, startAdminServer } from './admin.js';
+import { startTracing, traceRequest } from './tracing.js';
 
 // Stage 10.5: every setting is read and checked once, in config.ts. A bad value
 // stops the server here with a message that names the variable.
 const config = loadConfigOrExit();
 // Stage 12.1: from here on every line goes through the logger, in the chosen format.
 configureLog({ format: config.logFormat, level: config.logLevel, instance: config.instanceId });
+// Stage 12.4: traces. Off (and no SDK is created) unless OTEL_EXPORTER_OTLP_ENDPOINT is set.
+const tracing = startTracing({
+  endpoint: config.otlpEndpoint,
+  serviceName: config.otelServiceName,
+  instance: log.settings().instance,
+  batchDelayMs: config.otelBatchDelayMs
+});
+if (tracing) log.info(`tracing on, sending spans to ${config.otlpEndpoint} as service ${config.otelServiceName}`);
 const PORT = config.port;
 const MCP_SERVER_URL = config.mcpServerUrl;
 const ISSUER_URL = config.issuerUrl;
@@ -353,16 +362,24 @@ const app = new Hono();
 // Origin checks and rate limits (Stage 10) and tracing (Stage 12) here.
 // Stage 12.1: it also opens the request context, so every line written while this
 // request runs carries the same `req` (and the session and caller, once known).
+// Stage 12.4: it also opens the request's trace span (a no-op when tracing is off). The
+// request line is written inside the span, so it carries the span's trace and span ids.
 app.use('*', (c, next) =>
-  runWithContext({ req: newRequestId() }, async () => {
-    const start = Date.now();
-    const t0 = performance.now();
-    await next();
-    log.info(`${c.req.method} ${new URL(c.req.url).pathname} ${c.res.status} ${Date.now() - start}ms`);
-    // Stage 12.3: one count per request, whatever the path, with method and status
-    // class as the only labels. The path is not a label: a caller can invent paths.
-    metrics.request(c.req.method, c.res.status, (performance.now() - t0) / 1000);
-  })
+  runWithContext({ req: newRequestId() }, () =>
+    traceRequest(
+      { method: c.req.method, path: new URL(c.req.url).pathname, headers: c.req.raw.headers },
+      async (done) => {
+        const start = Date.now();
+        const t0 = performance.now();
+        await next();
+        done(c.res.status);
+        log.info(`${c.req.method} ${new URL(c.req.url).pathname} ${c.res.status} ${Date.now() - start}ms`);
+        // Stage 12.3: one count per request, whatever the path, with method and status
+        // class as the only labels. The path is not a label: a caller can invent paths.
+        metrics.request(c.req.method, c.res.status, (performance.now() - t0) / 1000);
+      }
+    )
+  )
 );
 
 // Public: a client reads this before it has a token (Stage 9.2).
@@ -454,6 +471,9 @@ async function shutdown() {
   if (sweeper) clearInterval(sweeper);
   httpServer.close();
   await Promise.all([...sessions.values()].map((s) => s.transport.close()));
+  // Stage 12.4: send the spans still waiting in the batch (within a short budget), so the
+  // last requests before a restart are not lost.
+  await tracing?.shutdown();
   await redisClient?.quit().catch(() => {});
   process.exit(0);
 }

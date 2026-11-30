@@ -53,6 +53,15 @@ describe('logger: text format (the default)', () => {
     expect(lines).toEqual(['mcp-demo server running on http://localhost:1/mcp (stateful) instance=inst-1']);
   });
 
+  it('a detached line leaves out the request context, and never prints the flag (Stage 12.4)', () => {
+    const { logger, lines } = capture();
+    runWithContext({ req: 'r1', session: 's1', sub: 'alice' }, () => logger.warn('background work failed', { detached: true }));
+    expect(lines).toEqual(['[mcp-demo] background work failed instance=inst-1']);
+    // Without the flag, the same call inside a request carries the context, as before.
+    runWithContext({ req: 'r1' }, () => logger.warn('in a request'));
+    expect(lines[1]).toBe('[mcp-demo] in a request req=r1 instance=inst-1');
+  });
+
   it('prints an error\'s stack after the message', () => {
     const { logger, lines } = capture();
     logger.error('error handling request:', { err: new Error('boom') });

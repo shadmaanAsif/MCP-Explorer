@@ -38,8 +38,43 @@ describe('loadConfig (Stage 10.5)', () => {
       logLevel: 'info',
       instanceId: undefined,
       adminPort: undefined,
-      adminHost: '127.0.0.1'
+      adminHost: '127.0.0.1',
+      otlpEndpoint: undefined,
+      otelServiceName: 'mcp-explorer-server',
+      otelBatchDelayMs: 5000
     });
+  });
+
+  it('reads and checks the tracing settings (Stage 12.4)', () => {
+    const c = loadConfig({
+      OTEL_EXPORTER_OTLP_ENDPOINT: 'http://localhost:4318',
+      OTEL_SERVICE_NAME: 'my.svc',
+      OTEL_BSP_SCHEDULE_DELAY: '250'
+    });
+    expect([c.otlpEndpoint, c.otelServiceName, c.otelBatchDelayMs]).toEqual(['http://localhost:4318', 'my.svc', 250]);
+    // Off unless an endpoint is given; an empty value counts as not set (a Compose `${VAR:-}` gives one).
+    expect(loadConfig({ OTEL_EXPORTER_OTLP_ENDPOINT: '' }).otlpEndpoint).toBeUndefined();
+    expect(problems({ OTEL_EXPORTER_OTLP_ENDPOINT: 'localhost:4318' })).toEqual([
+      'OTEL_EXPORTER_OTLP_ENDPOINT: must be an http(s) URL'
+    ]);
+    // A value that is not a URL at all is reported, not thrown (the credentials check must not crash on it).
+    expect(problems({ OTEL_EXPORTER_OTLP_ENDPOINT: 'not a url' })).toEqual([
+      'OTEL_EXPORTER_OTLP_ENDPOINT: must be an http(s) URL'
+    ]);
+    expect(problems({ OTEL_SERVICE_NAME: 'two words' })).toEqual([
+      'OTEL_SERVICE_NAME: must be 1 to 64 letters, digits, dots, dashes or underscores'
+    ]);
+    expect(problems({ OTEL_BSP_SCHEDULE_DELAY: '0' })).toEqual([
+      'OTEL_BSP_SCHEDULE_DELAY: must be 1 or more (milliseconds)'
+    ]);
+  });
+
+  it('refuses a user name or password in the tracing address, and never prints it', () => {
+    const found = problems({ OTEL_EXPORTER_OTLP_ENDPOINT: 'http://user:hunter2@collector:4318' });
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatch(/^OTEL_EXPORTER_OTLP_ENDPOINT: must not contain a user name or password/);
+    expect(found.join('\n')).not.toContain('hunter2');
+    expect(found.join('\n')).not.toContain('user:');
   });
 
   it('reads and checks the log settings (Stage 12.1)', () => {

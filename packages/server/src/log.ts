@@ -13,6 +13,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
 import { hostname } from 'node:os';
+import { isSpanContextValid, trace } from '@opentelemetry/api';
 
 export const LOG_LEVELS = ['debug', 'info', 'warn', 'error'] as const;
 export const LOG_FORMATS = ['text', 'json'] as const;
@@ -49,6 +50,17 @@ export function setContext(fields: RequestContext): void {
 
 export const currentContext = (): RequestContext | undefined => storage.getStore();
 
+/**
+ * Stage 12.4: the trace the code is running inside, if there is one. A line written
+ * inside a span carries its `trace_id` and `span_id`, so a log line can be matched
+ * with the span in the trace backend (and the other way round). With tracing off
+ * there is no active span, so this returns nothing and lines look as before.
+ */
+export function activeTrace(): { trace_id: string; span_id: string } | undefined {
+  const span = trace.getActiveSpan()?.spanContext();
+  return span && isSpanContextValid(span) ? { trace_id: span.traceId, span_id: span.spanId } : undefined;
+}
+
 // ---- the logger ---------------------------------------------------------
 
 /**
@@ -56,8 +68,12 @@ export const currentContext = (): RequestContext | undefined => storage.getStore
  * `err` is an Error (or anything thrown): its stack is printed after the message.
  * `bare: true` leaves out the `[mcp-demo] ` prefix in text mode, for the two
  * start-up lines that never had one. It is not printed.
+ * `detached: true` (Stage 12.4) leaves out the request context and the trace ids, for a line
+ * that belongs to background work. A timer or a socket that was started while a request was
+ * running inherits that request's context, so without this a failed export would be reported
+ * with the `req`, `session` and `trace_id` of whichever request happened to start it.
  */
-export type LogFields = { [key: string]: unknown; err?: unknown; bare?: boolean };
+export type LogFields = { [key: string]: unknown; err?: unknown; bare?: boolean; detached?: boolean };
 
 export type Logger = {
   debug(msg: string, fields?: LogFields): void;
@@ -85,17 +101,22 @@ export function createLogger(initial: Partial<LogSettings> = {}, write: (line: s
 
   function emit(level: LogLevel, msg: string, fields: LogFields = {}) {
     if (RANK[level] < RANK[settings.level]) return;
-    const { err, bare, ...extra } = fields;
-    const context = storage.getStore() ?? {};
+    const { err, bare, detached, ...extra } = fields;
+    const context = (detached ? undefined : storage.getStore()) ?? {};
     // Order is fixed so lines look alike: who (instance, req, session, sub), then extras.
+    const traced = detached ? undefined : activeTrace();
     const known: Record<string, unknown> = {
       req: extra.req ?? context.req,
       session: extra.session ?? context.session,
-      sub: extra.sub ?? context.sub
+      sub: extra.sub ?? context.sub,
+      trace_id: extra.trace_id ?? traced?.trace_id,
+      span_id: extra.span_id ?? traced?.span_id
     };
     delete extra.req;
     delete extra.session;
     delete extra.sub;
+    delete extra.trace_id;
+    delete extra.span_id;
     const all = { ...known, ...extra };
 
     if (settings.format === 'json') {
