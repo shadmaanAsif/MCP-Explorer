@@ -439,7 +439,7 @@ The kill test, step by step:
 - **A call running on the killed instance is lost.** The test stops the owner while it is idle. A tool call that was mid-run when the instance died dies with it, and resumable streams (11.3) can only replay events that were already stored. The client calls again.
 - **Not tried through the proxy:** replaying a stream with `Last-Event-ID` on the other instance. The tests do it with two servers and Redis, but not behind nginx.
 - **Round-robin, no stickiness.** That is the point (any instance can answer), but it also means rate limits are per instance (decision D5 in the plan): two instances allow twice the rate.
-- **nginx looks up the instance names once, at startup.** Stopping and starting a container worked in my runs. Recreating one, which can change its IP, may need the proxy restarted. I have not tried that.
+- **nginx looks up the instance names once, at startup.** Stopping and starting a container worked in my runs. *Corrected in Stage 12.4:* I tried the case that can change an address, and it breaks. With Jaeger stopped (the 12.4 overlay), a restarted server took Jaeger's freed address, and nginx kept sending to the old addresses: every request timed out (`502` or `504`) until the proxy was restarted. Details in [the 12.4 notes](22-stage-12-observability.md).
 - **The proxy is a single point of failure,** and it has no TLS or auth. That is Stage 13.
 - **The mount is the host's `node_modules`,** which works here because the dependencies are plain JavaScript. A package with a native build would need a real image.
 

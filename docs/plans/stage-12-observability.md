@@ -1,6 +1,6 @@
 # Plan: Stage 12, observability
 
-**Phase 2, stage 4 of 5.** Branch: `22-stage-12-observability`. Status: 12.1 to 12.3 built; 12.4 and 12.5 planned. 12.1 and 12.2 are tested by you and committed; 12.3 is built and committed, and waits for your test run.
+**Phase 2, stage 4 of 5.** Branch: `22-stage-12-observability`. Status: 12.1 to 12.4 built; 12.5 planned. 12.1 and 12.2 are tested by you and committed; 12.3 and 12.4 are built and committed, and wait for your test runs.
 
 ## Goal
 
@@ -63,7 +63,7 @@ Key terms:
 - **Shutdown** (`shutdown()` at the end of `http.ts`): sets a flag, stops the sweeper, calls `httpServer.close()` without waiting for it, closes every session's transport, quits Redis and calls `process.exit(0)`. There is no wait for running requests, no timeout and no second-signal handling. `serve()` from `@hono/node-server` 2.1.5 returns `Server | Http2Server | Http2SecureServer` (its `.d.mts`).
 - **Things that read the log text today.** `test/helpers/http-server.ts` waits for `server running on`; `test/redis-sessions.test.ts` expects `session <id> rebuilt from the store`; `docker/kill-test.mjs` counts `server running on` and searches for `session <id> opened` and `session <id> rebuilt from the store`; the 11.4 doc greps `session $SID opened`. A logging change must not break these (D3).
 - **Compose.** `docker/compose.scale.yml` has healthchecks on `redis` and `issuer` (`wget` against `/jwks.json`, which works on the Alpine image) and none on `server-a` and `server-b`.
-- **SDK.** `@modelcontextprotocol/sdk` 1.32.2. A handler gets the request's `_meta` as `extra._meta` (`shared/protocol.js` sets `_meta: request.params?._meta`), and `create-server.ts` already reads `extra._meta?.progressToken`. The SDK parses `_meta` with `z.looseObject` (`types.js`), which keeps unknown keys, so a `traceparent` key should reach the handler. I have **not run** it (12.4 checks it first).
+- **SDK.** `@modelcontextprotocol/sdk` 1.32.2. A handler gets the request's `_meta` as `extra._meta` (`shared/protocol.js` sets `_meta: request.params?._meta`), and `create-server.ts` already reads `extra._meta?.progressToken`. The SDK parses `_meta` with `z.looseObject` (`types.js`), which keeps unknown keys, so a `traceparent` key reaches the handler. **Checked in 12.4:** a test sends it with the real MCP client and server, and the tool span's parent is the id it carried.
 
 ## The hard part (read this first)
 
@@ -102,8 +102,8 @@ Taking the middleware's `runWithContext` out made all 8 real-server tests fail, 
 | D6 | Where health and metrics live | A **separate admin listener** on `ADMIN_PORT`, bound to `ADMIN_HOST` (default `127.0.0.1`), off when `ADMIN_PORT` is unset. Not on the MCP port: then the Origin, auth and rate-limit guards and the proxy's `location /` never see `/metrics`, so it cannot be exposed by accident. The cost is one more port. The alternative is the MCP port with the proxy not routing them | accepted, built in 12.2 |
 | D7 | Readiness checks | Not shutting down, and the session store answers (Redis `PING` within 1 s, cached 2 s; the memory store is always ok). The issuer is **not** checked: keys are cached, and an issuer outage must not take every instance out of rotation at once | built in 12.2 (the answer names the check, never the error text, which can hold the Redis URL; only a change of state is logged) |
 | D8 | Metrics library | `@prometheus-io/client` 0.16.1, the official successor of `prom-client` (npm marks `prom-client` 15.1.3 deprecated: "replaced by @prometheus-io/client"): a pull endpoint needs no collector. The alternative is the OpenTelemetry metrics SDK. Labels are fixed small sets only: `method`, `tool` (known names, else `other`), `status_class`, `outcome`, plus `reason` and `kind` for two small counters. Never a session id or `sub` | built in 12.3; the library changed from the proposed `prom-client`, see the 12.3 notes |
-| D9 | Tracing | **Manual spans** with `@opentelemetry/api` 1.10.0, `@opentelemetry/sdk-trace-node` 2.12.0 and `@opentelemetry/exporter-trace-otlp-http` 0.301.2, exported over OTLP/HTTP. No auto-instrumentation: it patches modules and our package is ESM (`"type": "module"`), where that needs extra loader setup (from memory, **unverified**). Off unless `OTEL_EXPORTER_OTLP_ENDPOINT` is set, and then the API is a no-op | proposed |
-| D10 | Span names and attributes | Follow the OpenTelemetry MCP conventions: span `tools/call get_weather` (kind `SERVER`), attributes `mcp.method.name`, `gen_ai.tool.name`, `mcp.session.id`, `error.type`. The parent comes from `params._meta.traceparent` when present (SEP-414), else from the HTTP `traceparent` header. Never record `gen_ai.tool.call.arguments` or `.result` (opt-in and sensitive in the spec). These conventions are **Development** status, so names can change; we pin what we used in a comment | proposed |
+| D9 | Tracing | **Manual spans** with `@opentelemetry/api` 1.10.0, `@opentelemetry/sdk-trace` 3.1.1 and `@opentelemetry/exporter-trace-otlp-http` 0.301.2, exported over OTLP/HTTP, plus `context-async-hooks`, `core` and `resources` 3.1.1 (the plan named `sdk-trace-node` 2.12.0, which npm marks deprecated: "Use @opentelemetry/sdk-trace package"). No auto-instrumentation: it patches modules and our package is ESM (`"type": "module"`), where that needs extra loader setup (from memory, **unverified**). Off unless `OTEL_EXPORTER_OTLP_ENDPOINT` is set, and then the API is a no-op | built in 12.4 (six packages, not three; the note about auto-instrumentation is still from memory, not tried) |
+| D10 | Span names and attributes | Follow the OpenTelemetry MCP conventions: span `tools/call get_weather` (kind `SERVER`), attributes `mcp.method.name`, `gen_ai.tool.name`, `mcp.session.id`, `error.type`. The parent comes from `params._meta.traceparent` when present (SEP-414), and the HTTP request span is then a **link**; without one, the request span is the parent. Never record `gen_ai.tool.call.arguments` or `.result` (opt-in and sensitive in the spec). These conventions are **Development** status, so names can change; we pin what we used in a comment | built in 12.4; read from `open-telemetry/semantic-conventions-genai` on 2026-11-29, because opentelemetry.io now says the page moved; see the 12.4 notes |
 | D11 | Shutdown | On `SIGTERM`/`SIGINT`: readiness goes `503`, stop accepting connections, wait for in-flight requests up to `SHUTDOWN_GRACE_MS` (default 8000, below Docker's default stop timeout of 10 s, which I have not re-checked), then close live streams and transports, flush traces, quit Redis, exit `0`. A second signal or the grace limit exits `1`. Session records stay in Redis (as in 11.2) | proposed |
 | D12 | stdio and stateless modes | The logger applies to stdio too (stderr only, so the protocol channel stays clean). Health, metrics, drain and traces are for the HTTP server. Stateless mode gets all of them, minus session fields | proposed; 12.2 part: the admin listener also runs in stateless mode (checked by hand, no automated test) and the stdio server has none, as it has no port |
 
@@ -146,6 +146,18 @@ Add `src/metrics.ts` with a `@prometheus-io/client` registry (D8) and `GET /metr
 Add `src/tracing.ts`: start the SDK when `OTEL_EXPORTER_OTLP_ENDPOINT` is set (validated in `config.ts`), otherwise leave the no-op API. A middleware span per HTTP request (parent from the `traceparent` header), and a span per `tools/call` made where the audit wrapper already wraps the handler (D10; parent from `params._meta.traceparent` when present). Put `trace_id` and `span_id` on every log line inside a span. First, a check that a custom `_meta` key (`traceparent`) reaches `extra._meta`; the schema should keep it (see "Starting point"), but it has not been run.
 *Files:* `src/tracing.ts` (new), `src/http.ts`, `src/audit.ts`, `src/log.ts`, `src/config.ts`, `package.json` (3 packages), `test/tracing.test.ts` (new, with the SDK's in-memory exporter), a trace backend for the compose stack (to choose in this step).
 *Done when:* a `tools/call` makes a `SERVER` span named `tools/call <tool>` with the D10 attributes; a `traceparent` in `_meta` becomes its parent; the log line for the call has the same `trace_id`; no argument or result is in any attribute; with the endpoint unset, no SDK is created.
+
+*Built in 12.4, and how it differs from the text above:*
+- **Six packages, not three (D9).** `@opentelemetry/sdk-trace-node` 2.12.0 is marked deprecated on npm ("Use @opentelemetry/sdk-trace package"), and the exporter itself depends on `@opentelemetry/sdk-trace` 3.1.1, so that is used. It has no Node-specific set-up, so the context manager (`context-async-hooks`), the propagator (`core`) and the resource (`resources`) come from sibling packages. All need Node 22.15 or newer. Versions come from `npm view` on 2026-11-29, installed at exact versions.
+- **The conventions moved (D10).** opentelemetry.io now says "Moved: Generative AI semantic conventions". They are in `open-telemetry/semantic-conventions-genai` (`model/mcp/spans.yaml`, `common.yaml`, `docs/gen-ai/mcp.md`). Read there on 2026-11-29: span type `mcp.server`, kind `server`, name `{mcp.method.name} {target}`, status `development`. The context in `params._meta` is the parent and the ambient context is attached as a link, so the code does that, and uses the request span as the parent only when `_meta` has no valid context.
+- **The `_meta` question is answered.** `params._meta.traceparent` reaches the handler through the SDK (an in-process test sends it with the real client and checks the span's parent).
+- **Names are from an allow-list.** The tool name is in the span name and in `gen_ai.tool.name` only for the tools in `KNOWN_TOOLS` (the 12.3 list), so a caller cannot create unbounded span names. An unknown name gives a span named `tools/call`.
+- **Errors.** A tool that reports `isError` is `error.type=tool_error`. Codes the conventions call the caller's fault (`-32700`, `-32600`, `-32601`, `-32602`, `-32002`) are recorded as `rpc.status_code` but are not errors. The status has no description, and no exception is recorded, because an error text can carry what the caller sent.
+- **Extra attributes and settings.** `gen_ai.operation.name` and `jsonrpc.request.id` (recommended by the conventions), and the settings `OTEL_SERVICE_NAME` and `OTEL_BSP_SCHEDULE_DELAY`. The endpoint must not hold a user name or password.
+- **`audit.ts` and `log.ts` changed as planned.** The audit line gains `trace_id`, and the logger adds `trace_id` and `span_id` inside a span. A new `detached` field on a log call leaves out the request context and the trace ids, for background work. Docker showed it was needed: an export failure was reported with the ids of an unrelated request.
+- **The flush on stop moved here from 12.5.** `shutdown()` waits up to 3 seconds for the tracer to send its batch. 12.5 will fold it into the drain.
+- **The trace backend is Jaeger v2** (`jaegertracing/jaeger:2.23.0`, about 55 MB, image tag checked on Docker Hub). It is in an overlay, `docker/compose.tracing.yml`, so the plain stack and the kill test are unchanged. Jaeger's API is under `/api/v3`; `/api/traces` is 404 in this version.
+- *Done when:* each condition above was met. A `tools/call` makes a `SERVER` span named `tools/call <tool>` with the D10 attributes (tests, and Jaeger in Docker); a `traceparent` in `_meta` becomes its parent (tests, and Jaeger); the log lines and the audit line have the same `trace_id` as the span (tests, and a comparison of Docker log lines with Jaeger's span ids); no argument or result is in any attribute (tests, which look for the argument values in everything the collector received); with the endpoint unset no SDK is created and no line has an id (tests).
 
 **12.5 Graceful shutdown.**
 Rewrite `shutdown()` (D11): count in-flight requests in the middleware; on the signal set `shuttingDown`, stop accepting, wait for the count to reach zero or `SHUTDOWN_GRACE_MS`, then close streams and transports, flush the tracer, quit Redis and exit. A second signal exits `1`. Keep the records in Redis. `serve()` returns a union that includes HTTP/2 types, so the connection-closing methods need a type narrow; their behaviour is **unverified** until this step.
@@ -253,11 +265,12 @@ With the Stage 11 proxy, a stopped instance is skipped after its first failed co
 | `src/log.ts` | new in 12.1 | Levels, text and JSON output, request context in `AsyncLocalStorage` |
 | `src/admin.ts` | new in 12.2 | Second listener: `/healthz`, `/readyz`, `/metrics` |
 | `src/metrics.ts` | new in 12.3 | `@prometheus-io/client` registry and the instruments |
-| `src/tracing.ts` | new in 12.4 | Start the SDK when configured, helpers to start spans and read `traceparent` |
+| `src/tracing.ts` | new in 12.4 | Start the SDK when configured; `traceRequest` and `traceToolCall` make the two spans and read `traceparent` |
 | `src/http.ts` | all steps | Request context, in-flight count, hooks for metrics and spans, the new `shutdown()` |
 | `src/audit.ts` | 12.1, 12.3, 12.4 | Already wraps every `tools/call`: carries `req` and `trace_id`, records the metric and the tool span |
 | `src/config.ts` | all steps | `LOG_FORMAT`, `LOG_LEVEL`, `INSTANCE_ID`, `ADMIN_PORT`, `ADMIN_HOST`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `SHUTDOWN_GRACE_MS`, validated at startup like the rest |
-| `docker/compose.scale.yml` | 12.2, 12.4 | Server healthchecks, a trace backend |
+| `docker/compose.scale.yml` | 12.2 | Server healthchecks and `INSTANCE_ID` |
+| `docker/compose.tracing.yml` | new in 12.4 | An overlay: Jaeger, and the OTLP settings for both servers |
 
 ### Dependencies
 
@@ -265,13 +278,14 @@ With the Stage 11 proxy, a stopped instance is skipped after its first failed co
 |---|---|---|
 | `AsyncLocalStorage` (`node:async_hooks`) | request context (D5) | built into Node, no package; behaviour with the SDK not verified |
 | `@prometheus-io/client` | metrics (D8) | 0.16.1, installed and used in 12.3 (engines `^22 \|\| ^24 \|\| >=26`). It replaces `prom-client`, which npm marks deprecated |
-| `@opentelemetry/api` | spans (D9) | npm shows 1.10.0; not installed |
-| `@opentelemetry/sdk-trace-node` | span processing (D9) | npm shows 2.12.0 (a 2.x version); not installed |
-| `@opentelemetry/exporter-trace-otlp-http` | sending spans (D9) | npm shows 0.301.2 (a 0.x version) and `engines.node` `>=22.15.0`; not installed |
-| A trace backend for compose | seeing traces (12.4) | not chosen. A collector with a console exporter or a Jaeger image would do; image names and ports are not verified |
+| `@opentelemetry/api` | spans (D9) | 1.10.0, installed and used in 12.4 |
+| `@opentelemetry/sdk-trace` | span processing (D9) | 3.1.1, installed in 12.4. It replaces `sdk-trace-node`, which npm marks deprecated |
+| `@opentelemetry/exporter-trace-otlp-http` | sending spans (D9) | 0.301.2 (a 0.x version, pinned exactly), `engines.node` `>=22.15.0`, installed in 12.4 |
+| `@opentelemetry/context-async-hooks`, `core`, `resources` | the active span across awaits, `traceparent`, the service name (D9) | 3.1.1 each, installed in 12.4 (the plan did not list them) |
+| A trace backend for compose | seeing traces (12.4) | Jaeger v2, `jaegertracing/jaeger:2.23.0` (about 55 MB), in `docker/compose.tracing.yml`. Its OTLP/HTTP receiver on 4318 and its API under `/api/v3` were checked by running it |
 | Node version | the exporter's `engines` | CI pins 24.22.2 and the default here is 22.23.4, both above 22.15.0. The repo sets no `engines` field |
 
-Versions above came from `npm view` and the OpenTelemetry MCP semantic-conventions page on 2026-11-22. Only `@prometheus-io/client` is installed so far (12.3); the OpenTelemetry packages are not installed or run yet. Each package is explained in the branch doc's **New packages** table in the step that adds it.
+Versions above came from `npm view` on 2026-11-22 and again on 2026-11-29 for the OpenTelemetry packages, and the MCP conventions from `open-telemetry/semantic-conventions-genai` on 2026-11-29. The packages of 12.1 to 12.4 are installed. Each package is explained in the branch doc's **New packages** table in the step that adds it.
 
 ## 4. How do we integrate it without breaking what exists?
 

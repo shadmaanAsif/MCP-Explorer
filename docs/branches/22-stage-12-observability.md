@@ -1,6 +1,6 @@
 # #22 — Stage 12: observability (`22-stage-12-observability`)
 
-**Status:** in progress. Steps 12.1 and 12.2 are built, tested by you, committed and pushed. Step 12.3 is built and committed, and waits for your test run (see its "Test it yourself" section). Steps 12.4 and 12.5 are planned, nothing built. Plan: [docs/plans/stage-12-observability.md](../plans/stage-12-observability.md).
+**Status:** in progress. Steps 12.1 and 12.2 are built, tested by you, committed and pushed. Steps 12.3 and 12.4 are built and committed, and wait for your test runs (see their "Test it yourself" sections). Step 12.5 is planned, nothing built. Plan: [docs/plans/stage-12-observability.md](../plans/stage-12-observability.md).
 
 Stage 12 makes the server something you can **watch** (logs, health, metrics, traces) and something you can **stop cleanly**. Today its only window is plain text on stderr, with nothing that says which session a line belongs to.
 
@@ -11,7 +11,7 @@ Stage 12 makes the server something you can **watch** (logs, health, metrics, tr
 | 12.1 | Structured logs: every line carries `req`, `session`, `sub` and `instance` | Built and tested by you; committed and pushed |
 | 12.2 | `/healthz` and `/readyz` on an admin port, compose healthchecks | Built; 342 passed and 22 skipped without Redis, 364 of 364 with Redis; tested by you |
 | 12.3 | `/metrics` with a fixed set of labels | Built; waiting for your test run |
-| 12.4 | OpenTelemetry traces | Planned |
+| 12.4 | OpenTelemetry traces | Built; 399 passed and 24 skipped without Redis, 423 of 423 with Redis; waiting for your test run |
 | 12.5 | Graceful shutdown | Planned |
 
 ## 12.1 Structured logs with a session id
@@ -749,13 +749,369 @@ Use two terminal tabs, on Node 24 (`nvm use 24.22.2`), from the repo root. Tab 1
     docker compose -f docker/compose.scale.yml down -v
     ```
 
+## 12.4 Traces
+
+### What
+
+This step brings six packages, 18 imported names and several new terms (trace, span, parent, link, exporter and others). Each one is explained, with what it is for and where it is used, under [New packages](#new-packages-124) and [New names and terms](#new-names-and-terms-124).
+
+- **`src/tracing.ts` (new):** starts OpenTelemetry when asked, and wraps two places in a **span** (one timed step of a request):
+
+  | Span | Made where | Name | Kind | Attributes |
+  |---|---|---|---|---|
+  | One HTTP request | the request middleware in `http.ts` | `POST /mcp`. A path or method we do not know is left out of the name | `SERVER` | `http.request.method`, `http.route` (only for `/mcp`), `http.response.status_code` |
+  | One tool call | the audit wrapper in `audit.ts`, around the handler | `tools/call add`. Just `tools/call` for a name that is not one of ours | `SERVER` | `mcp.method.name`, `gen_ai.operation.name`, `gen_ai.tool.name`, `mcp.session.id`, `jsonrpc.request.id`, and `error.type` and `rpc.status_code` when the call failed |
+
+- **Three new settings**, checked at startup in `config.ts` like the others. They use OpenTelemetry's own variable names, so an operator's existing knowledge applies:
+
+  | Setting | Default | Meaning |
+  |---|---|---|
+  | `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | Where to send spans, as an `http(s)` address such as `http://localhost:4318`. **Unset means tracing is off and no OpenTelemetry code runs.** An address with a user name or password is refused, because the address is printed in a log line. Credentials go in `OTEL_EXPORTER_OTLP_HEADERS`, which the exporter reads itself |
+  | `OTEL_SERVICE_NAME` | `mcp-explorer-server` | The `service.name` every span carries |
+  | `OTEL_BSP_SCHEDULE_DELAY` | `5000` | Milliseconds that finished spans wait before they are sent in a batch |
+
+- **Log lines carry the ids.** A line written inside a span has `trace_id` and `span_id` next to `req` and `session`, and the audit line for a call has `trace_id`. So a log line and the span for the same moment can be found from each other.
+- **Spans are sent when the server stops.** `shutdown()` now waits up to 3 seconds to send what is still in the batch, so the last requests before a restart are not lost.
+- **`docker/compose.tracing.yml` (new):** an overlay for the scale stack. It adds a Jaeger container (the trace viewer) and turns tracing on for both servers. It is a separate file, so the plain stack and the kill test are unchanged.
+- **Not changed:** what a client sees on `/mcp`, the auth guards, the stores, and any log line when no endpoint is set.
+
+### Why
+
+- **Logs, metrics and traces answer different questions.** A log says what happened. A metric says how often. A trace says where the time of **one** request went, as a tree of timed steps with one shared id.
+- **A caller's trace can continue through us.** An MCP client that traces its own work sends `traceparent` in the request's `params._meta`, as the OpenTelemetry MCP conventions say. Our tool span then joins the caller's trace, so one trace can cover the client and the server.
+- **Today there are two spans, so a trace shows less than you may expect.** It says which instance served the call, how long the tool took, and that the HTTP part was quick. It does not yet show where time went inside a tool, such as the weather API or Redis. That would need more spans (see Known limits). What it already gives is the link: the same ids sit on the log lines.
+- **Off by default, and a no-op when off.** With the endpoint unset, `startTracing` returns nothing, no SDK is created, and the two wrappers call the code they wrap and nothing more. A laptop run is unchanged.
+
+### How
+
+```mermaid
+flowchart LR
+  C["Client<br/>traceparent in the header or in params._meta"] --> MW["Request middleware<br/>traceRequest: span POST /mcp"]
+  MW --> SDK["MCP SDK<br/>runs the tools/call handler"]
+  SDK --> AU["Audit wrapper<br/>traceToolCall: span tools/call add"]
+  AU --> T["The tool"]
+  MW --> L["Log lines and the audit line<br/>read the active span"]
+  AU --> L
+  MW -- finished spans --> B["Batch processor"]
+  AU -- finished spans --> B
+  B --> X["OTLP exporter<br/>POST /v1/traces"]
+  X --> J["Jaeger or any collector"]
+```
+
+1. **Off unless asked.** `startTracing()` returns `undefined` when there is no endpoint, and the global OpenTelemetry API stays its built-in no-op. `traceRequest` and `traceToolCall` begin with `if (!enabled)` and then just call what they wrap.
+2. **Three global hooks when on.** The **context manager** keeps "the active span" across awaits (it is built on `AsyncLocalStorage`, like our request context from 12.1). The **propagator** reads `traceparent`. The **tracer provider** makes real spans. A **resource** says which service and instance the spans come from (`service.name`, and `service.instance.id`, which is the same value the log lines carry as `instance`).
+3. **The request span.** The middleware reads the request's `traceparent` header. If it is valid, the span continues that trace. If it is missing or malformed, the span starts a new one. Only a `5xx` marks the span as an error: a `401` or `404` is the caller's doing. The request line is logged inside the span, so it carries the span's ids.
+4. **The tool span, and its parent.** The OpenTelemetry MCP conventions say the context in `params._meta` is the parent, and the current context (here the HTTP request span) is attached as a **link**, because the two are independent: one HTTP request can carry several MCP calls. So:
+   - a valid `_meta.traceparent` is the parent, and the request span becomes a link;
+   - without one, the request span is the parent (the plan's "else the HTTP header");
+   - a malformed `traceparent` is ignored.
+5. **The tool span's name and attributes.** The tool name goes in the name and in `gen_ai.tool.name` only when it is one of ours (`toolLabel()` from 12.3, the same allow-list as the metric label). A caller can send any name, and an unbounded span name is a problem for a trace backend as an unbounded label is for metrics. **Never recorded:** the tool's arguments and result (they are opt-in in the conventions and can hold locations or paths), the caller's `sub`, the client address, and an error's message or stack.
+6. **Errors on the tool span.** A tool that reports `isError` gets `error.type = tool_error` and status `ERROR`. A thrown JSON-RPC error records `rpc.status_code`. Codes the conventions call the caller's fault (`-32700`, `-32600`, `-32601`, `-32602` and `-32002`, which includes an unknown tool) are not marked as errors. Any other code, or a plain exception, gets `error.type` and status `ERROR`. The status has no description, because an error text can carry what the caller sent.
+7. **Ids on log lines.** `activeTrace()` in `log.ts` reads the active span. Every line the logger writes inside a span gets `trace_id` and `span_id`, and the inner span wins, so a line inside a tool call carries the tool span's id. `auditEvent()` does the same for `trace_id`. Outside any span, nothing is added.
+8. **Sending.** Finished spans go to a **batch processor**, which sends them every `OTEL_BSP_SCHEDULE_DELAY` milliseconds to the OTLP exporter. The exporter posts JSON to `<endpoint>/v1/traces`. A failed send is reported through OpenTelemetry's own diagnostics channel, which is silent until a logger is attached, so `tracing.ts` attaches one: it prints at most one `tracing: …` warning a minute. A collector that is down does not slow or break requests.
+9. **On stop.** `shutdown()` calls the tracer's `shutdown()` (which sends the rest of the batch) and waits at most 3 seconds, so a collector that is down cannot hold the process open.
+10. **Compose.** `docker/compose.tracing.yml` adds `jaegertracing/jaeger:2.23.0` and gives both servers the endpoint `http://jaeger:4318`, a 1-second batch delay and the service name. Only the viewer's port, 16686, is published.
+
+**How this differs from the plan** (the plan's D9 and D10 are updated):
+- **The packages.** The plan named `@opentelemetry/sdk-trace-node` 2.12.0. `npm view` marks it deprecated ("Use @opentelemetry/sdk-trace package"), and the exporter itself depends on `@opentelemetry/sdk-trace` 3.1.1, so that is the one used. That package has no Node-specific setup, so the context manager and the propagator come from two more packages, and the resource from a sixth. See New packages.
+- **Where the conventions are.** The plan read them on opentelemetry.io. That page now says "Moved: Generative AI semantic conventions", and they live in the repository `open-telemetry/semantic-conventions-genai` (files `model/mcp/spans.yaml` and `docs/gen-ai/mcp.md`). I read them there on 2026-11-29. The span is still in **Development** status, so names may change; `tracing.ts` pins what it used in a comment.
+- **The parent.** The plan said "from `_meta.traceparent` when present, else from the HTTP `traceparent` header". The conventions add that the current HTTP context is attached as a link when `_meta` is used, so the code does that.
+- **Extra attributes.** `gen_ai.operation.name` (`execute_tool`) and `jsonrpc.request.id` are added, because the conventions recommend them. Not added: `mcp.protocol.version`, `network.*` and the client address.
+- **Two more settings than the plan named.** `OTEL_SERVICE_NAME` and `OTEL_BSP_SCHEDULE_DELAY`, with the standard OpenTelemetry names.
+- **The flush on stop** was in 12.5 in the plan. It is here because a batch that is never sent loses the last spans, and 12.5 will fold it into the drain.
+
+### Example, from a real run
+
+The Compose scale stack with the tracing overlay (auth on, two servers behind the nginx proxy, Jaeger as the backend). I opened a session through the proxy, then made three calls: `add` with a trace context in `params._meta`, `divide` by zero, and `add` with no trace context. I read the traces back from Jaeger's API. Ids are shortened with `…`:
+
+```
+trace 2bcceb59…   the trace id the client put in params._meta
+  tools/call add     SERVER  parent=c34ace2a6bc99fbf (the client's span)
+                     LINK -> POST /mcp span ca9cfb6d… of trace 957a11dc…   207µs  UNSET  instance=server-b
+      mcp.method.name=tools/call  gen_ai.operation.name=execute_tool  gen_ai.tool.name=add
+      mcp.session.id=a9a82062-…   jsonrpc.request.id=2
+
+trace 957a11dc…   the HTTP request that carried that call, in its own trace
+  POST /mcp          SERVER  parent=-   6108µs  UNSET  instance=server-b
+      http.request.method=POST  http.route=/mcp  http.response.status_code=200
+
+trace 37120e29…   divide by zero, no trace context sent: one trace, two spans
+  POST /mcp          SERVER  parent=-                        1815µs  UNSET
+  tools/call divide  SERVER  parent=f7099d7b… (POST /mcp)     230µs  ERROR  error.type=tool_error
+```
+
+- **The trace the client sent is the tool span's trace**, and the HTTP request span that carried it is a different trace that the tool span links to. That is the conventions' rule, and it worked through nginx and OTLP.
+- **Without a trace context, the tool span is a child of the request span**, in one trace.
+- **A tool that reports an error** makes its span `ERROR` with `error.type=tool_error`. The HTTP request span stays `UNSET`, because the answer was `200`.
+- **`instance`** is `server-a` or `server-b`, the `INSTANCE_ID` from Compose, so one trace shows which instance served the call.
+- **Log lines match the spans.** A request line on `server-a` reads `POST /mcp 200 5ms req=d0b1f93e session=a9a82062-… sub=alice trace_id=a2c4f393… span_id=0eeeda85878ac496 instance=server-a`, and Jaeger's `POST /mcp` span in trace `a2c4f393…` has span id `0eeeda85878ac496`. The audit line for the `_meta` call has `"trace_id":"2bcceb59…"`.
+- **The HTTP `traceparent` header** is continued the same way: a request that carried one is in the caller's trace, with a parent span id set.
+- **Sizes:** the `add` tool span took about 0.2 to 0.6 ms. The first `POST /mcp` of a session, which creates it, took 29 ms.
+
+### Proof
+
+- **35 new tests.** 32 are in [`test/tracing.test.ts`](../../packages/server/test/tracing.test.ts), 1 in `log.test.ts` and 2 in `config.test.ts`. None needs Redis.
+  - **2 with tracing off:** `startTracing` returns nothing, the global API is the no-op, and the two wrappers just run what they wrap. And `tracesUrl` adds `/v1/traces` once.
+  - **13 on the tool span, in process.** The real MCP client and server are joined in memory and the SDK's own in-memory exporter catches the spans. They cover the name, kind and attributes, no argument or result anywhere on the span, `_meta.traceparent` reaching the handler and becoming the parent, the request span as the parent when there is no `_meta`, `_meta` as the parent with the request span as a link, a `-00` flag recording nothing, a malformed `traceparent` ignored, an unknown tool name kept out of the span, `isError`, the caller's-fault codes, a thrown error recorded by class name only, and the audit line carrying the trace id.
+  - **7 on the request span:** name and status, only a `5xx` is an error, a made-up path or method never in the name, the caller's `traceparent` header continued (and not when it is `-00`), a new trace when there is none, and a thrown error recorded by class name only.
+  - **3 on log lines inside a span, plus 1 in `log.test.ts`:** the ids on a line and the inner span winning, the text format, and a `detached` line carrying no ids.
+  - **7 against the real compiled server and a fake collector.** The spans arrive over OTLP/HTTP JSON at `/v1/traces` with the right service and instance and parents; an HTTP `traceparent` is continued; the log lines and the audit line carry the ids of the spans that were sent; the argument values, the weather text and a made-up tool name are in nothing the collector received; spans still waiting in a batch of a minute are sent when the server is stopped; a collector that is down does not break requests, warns once as one short line without request ids, and does not hold the stop; and with no endpoint there is no start-up line, no ids and nothing sent.
+  - **2 on settings:** the three variables and their checks, and a user name or password in the address refused and never printed.
+- **Mutation checks: 20 breaks.** I broke the code 16 ways, then 4 more for the `detached` fix, rebuilt each time and ran the files. Each break made the tests I expected fail, and the files were restored from a copy with matching checksums:
+
+  | Break | Tests that failed |
+  |---|---|
+  | Ignore `_meta.traceparent` | 7 |
+  | Never attach the request span as a link | 3 |
+  | Put any tool name in the span name | 2 |
+  | Record the tool arguments as an attribute | 2 |
+  | Record the exception (message and stack) | 1 |
+  | Do not flush the tracer on shutdown | 1 |
+  | Do not attach the diagnostics logger | 1 |
+  | Create the SDK with no endpoint | 3 |
+  | Leave the ids off log lines | 3 |
+  | Leave the trace id off the audit line | 2 |
+  | Treat every 4xx as a server error | 1 |
+  | Put the raw path in the request span name | 1 |
+  | Put the raw method in the request span | 1 |
+  | Ignore the caller's `traceparent` header | 2 |
+  | Never mark a tool that reports `isError` | 1 |
+  | Treat every JSON-RPC error as the server's fault | 1 |
+  | `detached` still wears the request context | 2 |
+  | `detached` still wears the trace ids | 1 |
+  | The exporter warning is not detached | 1 |
+  | The exporter warning is the raw JSON dump | 1 |
+
+- **Three mistakes of mine, found and fixed.**
+  - **A bad endpoint crashed the check.** A config test sent `not a url`, and my "no user name or password" check threw a `TypeError` (a stack trace at start-up) instead of reporting it. It now cannot throw.
+  - **The export warning was noisy and wore the wrong ids.** The tests passed, and Docker showed the problem. With Jaeger stopped, the warning printed the exporter's whole JSON error with its stack, and it carried the `req`, `session`, `sub` and `trace_id` of an unrelated request, because the exporter's timers inherited that request's context. It is now one short line and `detached` from any request.
+  - **My first "collector down" check in Docker never ran.** A shell variable holding the compose command did not split into words in zsh, so Jaeger was never stopped and the calls looked fine. I redid it with a function.
+- **No flakiness:** 8 of 8 parallel runs of the tracing file (31 tests at that point) passed.
+- **Full suite:** `pnpm test` gave 399 passed and 24 skipped without Redis, and 423 of 423 with `REDIS_URL` set (Redis 7). That is 35 more than after 12.3 (364 passed and 24 skipped; 388 of 388). `pnpm install --frozen-lockfile` reports the lockfile up to date, and `pnpm typecheck` is clean.
+- **By hand, in zsh, with the commands of the test steps below.** A local server sending to a tiny collector: the spans arrived, and the audit line carried the trace id I had sent in `_meta`. The Docker steps against Jaeger: all 8 spans of the 5 requests were stored, with parents, the link, `tool_error` and the instance.
+- **In Docker** (six containers: Redis, issuer, two servers, nginx and Jaeger):
+  - **Compose:** `up --wait` returned with everything healthy, and the overlay sent spans from both servers over the Compose network to `jaeger:4318`.
+  - **Traces:** I read them back from Jaeger's `/api/v3`. A header `traceparent` through nginx was continued, a `_meta` one became the tool span's parent with a link to the request span, and a call with no context was one trace of two spans. See the example above.
+  - **Log lines and spans match.** A request line's `trace_id` and `span_id` were the ids Jaeger stored for that span, and the audit line had the trace id of the `_meta` call.
+  - **A stopped collector:** five more calls all answered `200`, and each server printed one short `tracing: getaddrinfo ENOTFOUND jaeger` line.
+  - **The kill test passed once with Jaeger running, and 3 of 3 on the plain stack (no overlay). With Jaeger stopped it failed in 5 of 5 runs** (`502` or `504` after the owner was stopped). The cause is the proxy and not tracing, and it is in Known limits: nginx looks up the instance names once, and stopping Jaeger freed an address that a restarted server then took.
+
+### Known limits
+
+- **Two spans, so nothing is shown below the tool.** The weather fetch, Redis commands and the stores are not spans. A slow `get_weather_batch` shows as one long tool span, and you cannot see which part was slow. They would each need a manual span. Automatic instrumentation was avoided on purpose (D9), and I did not try it on this ESM package, so the plan's note that it needs extra set-up is still from memory.
+- **Only `tools/call` gets an MCP span.** `initialize`, `tools/list`, prompts and resources have the HTTP request span only, because only the audit wrapper's one handler is wrapped. The stdio server has no spans at all (it has no audit wrapper).
+- **A refused call has no tool span.** A `401` or `403` is answered before the handler, so it has the request span only. I read this from the code and did not test it.
+- **The request span ends when the response is created, not when a streamed answer ends.** The same limit as the HTTP duration metric in 12.3. The tool span carries the real time.
+- **Spans live in a per-process batch.** A hard kill (`SIGKILL`, a crash, the machine dying) loses up to `OTEL_BSP_SCHEDULE_DELAY` milliseconds of them, and the queue holds 2048 spans before it drops new ones (the SDK default). On `SIGTERM` the server sends what is left within 3 seconds, and gives up after that so a down collector cannot hold the stop.
+- **No sampling policy.** The SDK default applies: every new trace is recorded, and a trace that continues a caller's follows the caller's sampled flag, so `traceparent` ending in `-00` records nothing (a test shows it). That is fine for a development stack. A busy service would want sampling, which is out of scope.
+- **Only `traceparent` and `tracestate` are read.** `baggage` is not used.
+- **The conventions are in Development status.** Names may change. Not recorded: `mcp.protocol.version`, the `network.*` attributes, the client address, and the caller's `sub`. `mcp.session.id` is recorded, so anyone who can read the traces can read session ids. They cannot use one without the caller's token, because of the owner check from Stage 11.
+- **The exporter's own variables are not validated.** `OTEL_EXPORTER_OTLP_HEADERS`, `_TIMEOUT`, `_COMPRESSION` and the certificate settings are read by the exporter from the environment, so a mistake in them is not caught at start-up.
+- **One warning a minute, for any tracing problem.** A second kind of problem inside that minute is not printed.
+- **Not run:** Jaeger's UI in a browser (I read its API), a real MCP client that puts `traceparent` in `_meta` (I sent it by hand, and I do not know whether Cursor or the Inspector do), a collector that needs auth headers, and a stateless-mode server with tracing.
+- **Stopping Jaeger broke the proxy's failover, and the cause is nginx, not tracing.** nginx looks up `server-a` and `server-b` once, when it starts, and keeps those addresses. A restarted container is given an address from the free ones on the network. With Jaeger stopped, its address was free, and the kill test's restart of the survivor took it, so nginx kept sending to addresses that now belonged to other containers. I saw this only with Jaeger, and I did not try stopping other containers. I compared the addresses: nginx's error log showed `172.23.0.5` and `172.23.0.6`, while `server-b` was at `172.23.0.3` and `server-a` at `172.23.0.5`. Every request timed out while connecting (`504` or `502`). It is not a tracing problem, and a stopped collector does not break requests (five calls answered `200`). Restarting the proxy (`docker compose -f docker/compose.scale.yml restart proxy`) makes nginx read the names again, but I did not try it, and the kill test restarts a server itself, so it may meet the problem again. The test steps below avoid it by running the kill test **before** stopping Jaeger. A real fix needs nginx to look the names up again on its own, which I did not try.
+- **Jaeger v2.23 has no `/api/traces`.** Its API is under `/api/v3`, needs a time range, and answers in OTLP JSON. The overlay publishes only the UI port 16686, which serves both. Traces are kept in memory, so `down` forgets them, and the image (about 55 MB) is pulled the first time you use the overlay.
+- **The import cost** (about 50 ms) is paid by the stdio server too, because `audit.ts` imports `tracing.ts`.
+
+### New packages (12.4)
+
+| Package | Version | What it is | Why we use it | Where |
+|---|---|---|---|---|
+| `@opentelemetry/api` | 1.10.0 | The stable interface that code writes against to make spans: `trace`, `context`, `propagation` and friends. On its own it does nothing: until an SDK is registered, every call is a no-op. | So `log.ts`, `audit.ts` and the two wrappers can ask for "the active span" without caring whether tracing is on. `@prometheus-io/client` (12.3) already depends on it, so it was in the tree. | `src/tracing.ts`, `src/log.ts` |
+| `@opentelemetry/sdk-trace` | 3.1.1 | The implementation of that API for traces: `TracerProvider` (makes tracers), span processors (what happens to a finished span), samplers, and an in-memory exporter for tests. | It makes spans real and batches them. It replaces `@opentelemetry/sdk-trace-node` and `sdk-trace-base`, which npm marks deprecated. | `src/tracing.ts`, and the tests |
+| `@opentelemetry/exporter-trace-otlp-http` | 0.301.2 | Sends finished spans to a collector over **OTLP** (the OpenTelemetry protocol) on HTTP, as JSON. | Jaeger and most collectors accept OTLP/HTTP, so nothing extra is needed on their side. It is a 0.x version, so its API can change between minor versions: it is pinned exactly. | `src/tracing.ts` |
+| `@opentelemetry/context-async-hooks` | 3.1.1 | The **context manager** built on `AsyncLocalStorage`: it keeps "the active span" across awaits, timers and promise chains. | Without one, the active span is lost at the first `await`: the tool span would not find the request span, and log lines would have no ids. | `src/tracing.ts` |
+| `@opentelemetry/core` | 3.1.1 | Shared parts of the SDK. We use one: `W3CTraceContextPropagator`, which reads and writes the `traceparent` and `tracestate` headers. | It is the standard parser for `traceparent`, both for the HTTP header and for the one in `params._meta`. | `src/tracing.ts` |
+| `@opentelemetry/resources` | 3.1.1 | Describes the thing that produces the telemetry. `resourceFromAttributes()` builds that description from key-value pairs. | It puts `service.name` and `service.instance.id` on every span, so a backend shows which service and instance each one came from. | `src/tracing.ts` |
+
+- **Why six, not three.** The plan listed three. The new `sdk-trace` is not Node-specific, so the context manager, the propagator and the resource each come from a sibling package. pnpm will not let a file import a package that is only a dependency of another package, so all six are listed in `packages/server/package.json`, at exact versions.
+- **Versions** come from `npm view` on 2026-11-29.
+- **Node 22.15 or newer.** The `engines` field of `sdk-trace`, the exporter, `core`, `resources` and `context-async-hooks` says `>=22.15.0`. CI pins 24.22.2 and your default Node 22.23.4 qualifies. The Node 20.19.5 on this machine does not.
+- **The cost.** The exporter is pre-1.0. Importing all six took about 50 ms when warm (`api` about 10 ms, `sdk-trace` with its siblings about 25 ms, the exporter about 20 ms). That is paid even with tracing off, because `audit.ts` imports `tracing.ts`, and so the stdio server loads them too.
+- **What the packages depend on:** `sdk-trace` needs `core`, `resources` and `@opentelemetry/semantic-conventions`; the exporter needs `sdk-trace` and two OTLP packages.
+
+### New names and terms (12.4)
+
+**The import lines.** Everything this step takes from the packages is in these six lines of [`src/tracing.ts`](../../packages/server/src/tracing.ts), plus one line in [`src/log.ts`](../../packages/server/src/log.ts):
+
+```ts
+import { context, diag, DiagLogLevel, propagation, ROOT_CONTEXT, SpanKind, SpanStatusCode, trace, type Link } from '@opentelemetry/api';
+import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
+import { W3CTraceContextPropagator } from '@opentelemetry/core';
+import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';
+import { resourceFromAttributes } from '@opentelemetry/resources';
+import { BatchSpanProcessor, SimpleSpanProcessor, TracerProvider, type SpanExporter } from '@opentelemetry/sdk-trace';
+// log.ts:
+import { isSpanContextValid, trace } from '@opentelemetry/api';
+```
+
+| Name | From | What it is | What we use it for |
+|---|---|---|---|
+| `trace` | api | The entry point for spans. `trace.getTracer(name)` gives a tracer that makes spans, `trace.getActiveSpan()` the span running now, `trace.setSpan(ctx, span)` a context with that span in it, and `trace.getSpanContext(ctx)` the ids inside a context. | Everywhere: to start the two spans, to read the active one for log lines, and `setGlobalTracerProvider` and `disable()` to switch tracing on and off. |
+| `context` | api | The holder of "what is active now". `context.active()` is the current context, and `context.with(ctx, fn)` runs `fn` with `ctx` active. | `traceRequest` and `traceToolCall` run the wrapped code inside `context.with(...)`, so everything it awaits sees the new span as active. |
+| `propagation` | api | Reads trace context out of a carrier and writes it back. `propagation.extract(ctx, carrier)` takes a plain object, such as the request headers or `params._meta`, and returns a context holding the remote span. | To read `traceparent` from the HTTP headers and from `_meta`. If the value is missing or malformed, it returns the context it was given, which is how the code tells "no valid parent". |
+| `ROOT_CONTEXT` | api | The empty context: nothing is active in it. | The base for `extract`, so a parent read from a request is never mixed with whatever happens to be active. |
+| `SpanKind` | api | What role the span plays. `SERVER` means "this span is the handling of a request that came from outside". | Both spans are `SERVER`. The conventions say an MCP server span is `SERVER`. |
+| `SpanStatusCode` | api | `UNSET` (the default: nothing to say), `OK` or `ERROR`. | We only ever set `ERROR`, and never give it a description. |
+| `diag`, `DiagLogLevel` | api | OpenTelemetry's own internal log channel, and its levels. It is silent until a logger is attached. | `attachDiagnostics()` attaches one at level `WARN`, so a failed export reaches our log as `tracing: …`, at most once a minute. |
+| `type Link` | api | A pointer from one span to another span that is not its parent. | The tool span links to the HTTP request span when the client's trace is its parent. |
+| `isSpanContextValid` | api | True when a span's ids are real. The no-op span has all-zero ids. | `activeTrace()` in `log.ts`: it adds ids to a line only when they are real. |
+| `AsyncLocalStorageContextManager` | context-async-hooks | The context manager. `.enable()` makes it ready, and `context.setGlobalContextManager()` installs it. | It is what makes the active span survive `await`. |
+| `W3CTraceContextPropagator` | core | The propagator for the W3C Trace Context format: `traceparent` and `tracestate`. | `propagation.setGlobalPropagator(new W3CTraceContextPropagator())`. Baggage, the other W3C header, is not used. |
+| `OTLPTraceExporter` | exporter | The exporter that posts spans as JSON. We pass it `url: <endpoint>/v1/traces`. It also reads `OTEL_EXPORTER_OTLP_HEADERS`, `_TIMEOUT` and a few more from the environment itself. | The real send path, behind the batch processor. |
+| `resourceFromAttributes` | resources | Builds a resource from key-value pairs. | `service.name` and `service.instance.id`. |
+| `BatchSpanProcessor` | sdk-trace | Collects finished spans and sends them in batches. The defaults, from its source: a queue of 2048 spans (more are dropped), batches of up to 512, one send every 5000 ms, and a send that is cancelled after 30 s. | The processor for real runs. We set only the delay (`OTEL_BSP_SCHEDULE_DELAY`). |
+| `SimpleSpanProcessor` | sdk-trace | Sends each span at once, when it ends. | Only with the test exporter, so a test can read spans without waiting. |
+| `TracerProvider` | sdk-trace | The object that makes tracers. We give it a resource and a processor. Its default **sampler** is "parent-based, always on": a new trace is always recorded, and a trace that continues a caller's follows the caller's sampled flag. | The one provider for the process, registered as the global one. |
+| `type SpanExporter` | sdk-trace | The interface an exporter implements: `export(spans, callback)` and `shutdown()`. | The type of the test hook in `startTracing({ exporter })`. The tests pass the SDK's `InMemorySpanExporter`. |
+
+**Terms and names of our own:**
+
+| Term | What it is | Why it is here |
+|---|---|---|
+| **Trace** | Everything that happened for one request, as a tree of spans that share one **trace id** (32 hex digits). | The unit you look up in Jaeger. |
+| **Span** | One timed step: a name, a start and an end, a **span id** (16 hex digits), the id of its parent, and **attributes** (key-value facts). | We make two kinds: the HTTP request and the tool call. |
+| **Parent, child and link** | A child span points at its parent, which is how a tree is built. A link points at another span that is related but not the parent. | The tool span's parent is the client's trace when `_meta` has one, and the request span is then a link. |
+| **`traceparent`** | The W3C Trace Context header: `00-<trace id>-<parent span id>-<flags>`, for example `00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01`. The last two digits are flags, and `01` means "sampled". | How a caller hands its trace to us. |
+| **`params._meta` and SEP-414** | `_meta` is the free-form object an MCP request can carry in `params`. SEP-414 is the MCP proposal that puts `traceparent`, `tracestate` and `baggage` in it, unprefixed. | Over HTTP the header covers only the HTTP request, not each MCP call inside it, so MCP clients put the context in `_meta` too. |
+| **OTLP, collector and backend** | OTLP is the protocol spans travel in. A collector or backend (here Jaeger) receives, stores and shows them. | Jaeger is the viewer in the Compose overlay. Any OTLP/HTTP receiver works. |
+| **Exporter and processor** | The processor decides when a finished span is sent (batched, or at once). The exporter knows how (OTLP over HTTP, or in memory for tests). | Two small objects behind one `TracerProvider`. |
+| **Context manager and propagator** | The context manager keeps "the active span" across async calls. The propagator turns a header into a context, and back. | Two of the three global hooks `startTracing` installs. The third is the provider. |
+| **Resource** | Facts about the thing producing spans: here the service name and the instance id. | Every span carries them, so you can filter by instance. |
+| **No-op API** | With no SDK registered, every OpenTelemetry call does nothing and returns an empty span. | It is why tracing off costs almost nothing, and why `log.ts` can ask for the active span all the time. |
+| **Semantic conventions** | The agreed names for spans and attributes, such as `mcp.method.name`. The MCP ones are in **Development** status. | So any backend that knows them can show an MCP call properly. `tracing.ts` pins what it used. |
+| **`startTracing()`** ([tracing.ts](../../packages/server/src/tracing.ts)) | Starts the SDK and returns `{ forceFlush, shutdown }`, or `undefined` when there is no endpoint (and no test exporter). `shutdown(budgetMs)` waits at most that long, then removes the global hooks. | Called once in `http.ts` at start-up, and again in the tests. |
+| **`traceRequest()`** | Runs a function inside the HTTP request span. It gets a `done(status)` function to call once the status is known. | The request middleware in `http.ts`. |
+| **`traceToolCall()`** | Runs a function inside the tool-call span, with the rules in How, steps 4 to 6. | The audit wrapper in `audit.ts`. |
+| **`tracingEnabled()` and `tracesUrl()`** | Whether the SDK is on, and `<endpoint>/v1/traces` with a trailing slash handled. | The first is the fast path that makes tracing off free. The second is tested on its own. |
+| **`activeTrace()`** ([log.ts](../../packages/server/src/log.ts)) | Returns `{ trace_id, span_id }` for the span running now, or nothing. | The logger and the audit line use it. |
+| **`CALLER_FAULT_CODES`** | The JSON-RPC error codes the conventions say are not the server's fault. | So an unknown tool, bad arguments and similar are not red in a trace. |
+| **`OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_SERVICE_NAME`, `OTEL_BSP_SCHEDULE_DELAY`** | The three settings. `BSP` stands for "batch span processor". | Standard OpenTelemetry names, checked in `config.ts`. |
+
+### Test it yourself (12.4)
+
+Use three terminal tabs for steps 3 to 10 (tab R for the collector, tab 1 for the server, tab 2 for `curl`), on Node 24 (`nvm use 24.22.2`), from the repo root. Steps 11 to 17 use Docker and one tab. I ran each step's commands in zsh, the shell you use. Steps 1 to 10 I ran as written, except that I wrote the server's output straight to a file where the steps pipe it through `tee`. I ran the Docker steps 11 to 14 and 16 as one script of the same commands, and the kill test (step 15) on its own with Jaeger running, where it passed once. I did **not** run steps 11 to 17 in this exact order as one sequence, and I did not open Jaeger's UI (step 14). You have not run any of them yet.
+
+1. **Build.** If `packages/web` stops with a Next.js security notice, run the build again: that has been the cause of the earlier "intermittent" failure, and a second run passed each time.
+   ```bash
+   pnpm build
+   ```
+2. **Run the new tests.** The tracing file needs no Redis. Expect `32 passed (32)`. Then the log and config tests: expect `47 passed | 1 skipped (48)`, or `48 passed (48)` with Redis running and `REDIS_URL=redis://localhost:6379` set:
+   ```bash
+   pnpm exec vitest run packages/server/test/tracing.test.ts
+   ```
+   ```bash
+   pnpm exec vitest run packages/server/test/log.test.ts packages/server/test/config.test.ts
+   ```
+3. **Tab R:** start a tiny collector that prints every span it receives. It stands in for Jaeger, so no Docker is needed for this part. Expect `collector listening on 4319`:
+   ```bash
+   node -e "require('http').createServer((q,r)=>{let b='';q.on('data',c=>b+=c);q.on('end',()=>{for(const rs of JSON.parse(b).resourceSpans)for(const sc of rs.scopeSpans)for(const s of sc.spans)console.log(s.name.padEnd(18),'trace',s.traceId,'parent',s.parentSpanId||'-');r.end('{}')})}).listen(4319,'127.0.0.1',()=>console.log('collector listening on 4319'))"
+   ```
+4. **Tab 1:** start the server with tracing on, and keep a copy of its output. Expect `tracing on, sending spans to http://127.0.0.1:4319 as service mcp-explorer-server instance=<your host name>`, then `server running on http://localhost:4785/mcp (stateful)`:
+   ```bash
+   MCP_SERVER_PORT=4785 AUTH_REQUIRED=0 SESSION_STORE=memory OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4319 OTEL_BSP_SCHEDULE_DELAY=200 pnpm start:http 2>&1 | tee /tmp/mcp-12-4.log
+   ```
+5. **Tab 2:** open a session. Auth is off here, so no token is needed. Set the headers, then get a session id (expect a UUID), then finish the handshake:
+   ```bash
+   H=(-H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -H 'Mcp-Protocol-Version: 2025-11-25')
+   ```
+   ```bash
+   SID=$(curl -si -X POST 'http://127.0.0.1:4785/mcp' "${H[@]}" -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}' | grep -i '^mcp-session-id:' | awk '{print $2}' | tr -d '\r'); echo "SID=[$SID]"
+   ```
+   ```bash
+   curl -s -o /dev/null -X POST 'http://127.0.0.1:4785/mcp' "${H[@]}" -H "Mcp-Session-Id: $SID" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+   ```
+6. **Tab 2:** make two calls. The first is `add` with a trace context in `params._meta`, the way an MCP client that traces its own work would send it. Expect `"text":"5"`. The second is `divide` by zero, a tool error, with no trace context:
+   ```bash
+   curl -s -X POST 'http://127.0.0.1:4785/mcp' "${H[@]}" -H "Mcp-Session-Id: $SID" -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"add","arguments":{"a":2,"b":3},"_meta":{"traceparent":"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"}}}'
+   ```
+   ```bash
+   curl -s -o /dev/null -X POST 'http://127.0.0.1:4785/mcp' "${H[@]}" -H "Mcp-Session-Id: $SID" -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"divide","arguments":{"a":1,"b":0}}}'
+   ```
+7. **Tab R:** read what the collector printed. Expect six lines (their order may differ): a `POST /mcp` for each request, and the two tool spans. The `tools/call add` line has trace `4bf92f3577b34da6a3ce929d0e0e4736`, the one you sent, and parent `00f067aa0ba902b7`. The `tools/call divide` line has a parent, which is its request's `POST /mcp` span, and it shares its trace id with that `POST /mcp` line:
+   ```
+   POST /mcp            trace <id> parent -
+   tools/call add       trace 4bf92f3577b34da6a3ce929d0e0e4736 parent 00f067aa0ba902b7
+   POST /mcp            trace <another id> parent -
+   tools/call divide    trace <id of its POST /mcp> parent <that span's id>
+   POST /mcp            trace <id of the divide call> parent -
+   POST /mcp            trace <id> parent -
+   ```
+8. **Tab 2:** find the call in the server's output by its trace id. Expect one line, the audit line, with `"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736"` and `"tool":"add"`. The request line for that call is in a different trace, so it is not found by this id. Then count the lines that carry any trace id; expect a small number (I saw 7):
+   ```bash
+   grep 4bf92f3577b34da6a3ce929d0e0e4736 /tmp/mcp-12-4.log
+   ```
+   ```bash
+   grep -c trace_id /tmp/mcp-12-4.log
+   ```
+9. **Tracing is off by default.** In tab 1 press Ctrl+C, then start the server **without** the endpoint. In tab 2 get a new session id (the header array is still set, so repeat only the second and third commands of step 5), then make the `add` call from step 6 again, `_meta` included. Expect `0` from the `grep`: no `tracing on` line, and no line with an id, even though the call carried a `traceparent`:
+   ```bash
+   MCP_SERVER_PORT=4785 AUTH_REQUIRED=0 SESSION_STORE=memory pnpm start:http 2>&1 | tee /tmp/mcp-12-4-off.log
+   ```
+   ```bash
+   grep -c -E 'trace_id|tracing on' /tmp/mcp-12-4-off.log
+   ```
+10. **A bad setting stops the server.** Press Ctrl+C in tab 1 and Ctrl+C in tab R first. Expect `Invalid configuration:` and a line that names `OTEL_EXPORTER_OTLP_ENDPOINT`, and that the `pw` you typed is not printed. Then the second address, which is not `http(s)`. Each exits with `1`:
+    ```bash
+    OTEL_EXPORTER_OTLP_ENDPOINT=http://user:pw@127.0.0.1:4319 MCP_SERVER_PORT=4785 pnpm start:http
+    ```
+    ```bash
+    OTEL_EXPORTER_OTLP_ENDPOINT=localhost:4319 MCP_SERVER_PORT=4785 pnpm start:http
+    ```
+11. **Docker: start the stack with the tracing overlay.** Docker must be running, and the build from step 1 must be current. The first time, Docker pulls the Jaeger image (about 55 MB). If you have your own server on port 4771 or 16686, stop it first. Expect `Healthy` for redis, issuer, server-a, server-b, proxy and jaeger:
+    ```bash
+    docker compose -f docker/compose.scale.yml -f docker/compose.tracing.yml up -d --wait
+    ```
+12. **Docker: make calls through the proxy.** Auth is on in this stack, so get a token first. Expect a number near 600, then a UUID, then `200` three times (the `add` with a trace context, the `divide`, and an `add` with none):
+    ```bash
+    TOKEN=$(docker compose -f docker/compose.scale.yml -f docker/compose.tracing.yml exec -T issuer node packages/server/build/auth/issuer-cli.js token --sub alice --scope "mcp:tools weather:use"); echo ${#TOKEN}
+    ```
+    ```bash
+    H=(-H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -H 'Mcp-Protocol-Version: 2025-11-25')
+    ```
+    ```bash
+    SID=$(curl -si -X POST 'http://localhost:4790/mcp' "${H[@]}" -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}' | grep -i '^mcp-session-id:' | awk '{print $2}' | tr -d '\r'); echo "SID=[$SID]"
+    ```
+    ```bash
+    curl -s -o /dev/null -X POST 'http://localhost:4790/mcp' "${H[@]}" -H "Mcp-Session-Id: $SID" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+    ```
+    ```bash
+    for body in '{"name":"add","arguments":{"a":2,"b":3},"_meta":{"traceparent":"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"}}' '{"name":"divide","arguments":{"a":1,"b":0}}' '{"name":"add","arguments":{"a":1,"b":1}}'; do curl -s -o /dev/null -w '%{http_code}\n' -X POST 'http://localhost:4790/mcp' "${H[@]}" -H "Mcp-Session-Id: $SID" -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":$body}"; done
+    ```
+13. **Docker: read the traces back from Jaeger.** Wait about 3 seconds first: the overlay sends a batch every second. This asks Jaeger's API (under `/api/v3`; the old `/api/traces` is not in this version) for the last hour of the service and prints one line per span: name, trace id, parent, instance. Expect 8 lines for these 5 requests, on `server-a`, `server-b` or both (nginx alternates). Look for `tools/call add` in trace `4bf92f3577b34da6a3ce929d0e0e4736` with parent `00f067aa0ba902b7`, and `tools/call divide` and the other `tools/call add` each sharing a trace id with a `POST /mcp`:
+    ```bash
+    curl -s "http://localhost:16686/api/v3/traces?query.service_name=mcp-explorer-server&query.start_time_min=$(date -u -v-1H +%Y-%m-%dT%H:%M:%SZ)&query.start_time_max=$(date -u -v+1H +%Y-%m-%dT%H:%M:%SZ)&query.search_depth=50" | jq -r '.result.resourceSpans[] | . as $r | .scopeSpans[].spans[] | [.name, .traceId, (.parentSpanId // "-"), ($r.resource.attributes[] | select(.key=="service.instance.id") | .value.stringValue)] | @tsv'
+    ```
+14. **Docker: the log lines match the spans.** Expect the audit line of the `add` call with its trace id, from the server that handled it. You can also open Jaeger's UI with `open http://localhost:16686`, pick the service `mcp-explorer-server` and click **Find Traces** (I did not look at the UI myself, only at its API):
+    ```bash
+    docker compose -f docker/compose.scale.yml -f docker/compose.tracing.yml logs --no-log-prefix server-a server-b | grep 4bf92f3577b34da6a3ce929d0e0e4736
+    ```
+15. **Docker: the kill test still passes with tracing on.** Run it **before** the next step, because stopping Jaeger breaks it (see Known limits: the proxy). Expect six `PASS` lines and `KILL TEST PASSED`. You may also see a line saying a server already holds a live copy and is being restarted; that is normal:
+    ```bash
+    node docker/kill-test.mjs
+    ```
+16. **Docker: a collector that is down does not break requests.** Stop Jaeger, make three more calls, and wait for the warning, which can take 10 to 20 seconds because the exporter retries first. Expect `200` three times, and then, from each server that handled a call, **one** short line such as `tracing: getaddrinfo ENOTFOUND jaeger instance=server-a`, with no `req`, `session` or `trace_id` on it. Do not run the kill test after this step:
+    ```bash
+    docker compose -f docker/compose.scale.yml -f docker/compose.tracing.yml stop jaeger
+    ```
+    ```bash
+    for i in 1 2 3; do curl -s -o /dev/null -w '%{http_code}\n' -X POST 'http://localhost:4790/mcp' "${H[@]}" -H "Mcp-Session-Id: $SID" -d '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"add","arguments":{"a":1,"b":1}}}'; sleep 1.2; done
+    ```
+    ```bash
+    docker compose -f docker/compose.scale.yml -f docker/compose.tracing.yml logs --no-log-prefix server-a server-b | grep 'tracing:'
+    ```
+17. **Docker: clean up.** `-v` also removes the issuer key:
+    ```bash
+    docker compose -f docker/compose.scale.yml -f docker/compose.tracing.yml down -v
+    ```
+
 ## Try it end to end
 
-Steps 12.1 to 12.3 exist so far. This section grows with each step, and the full run-through comes with 12.5. Parts 1 to 6 are 12.1, Parts 7 to 9 are 12.2 and Parts 10 to 12 are 12.3. Each step's own "Test it yourself" section has the same commands, with the reasoning around them.
+Steps 12.1 to 12.4 exist so far. This section grows with each step, and the full run-through comes with 12.5. Parts 1 to 6 are 12.1, Parts 7 to 9 are 12.2, Parts 10 to 12 are 12.3 and Parts 13 to 15 are 12.4. Each step's own "Test it yourself" section has the same commands, with the reasoning around them.
 
 Use **two terminal tabs**, or three where a part says so. Tab 1 runs the server, on Node 24 (`nvm use 24.22.2`). Tab 2 sends requests with `curl`. Run every command from the repo root. Each part says which tab to use, what to type and what you should see, and names the matching steps in [Test it yourself (12.1)](#test-it-yourself-121) or [Test it yourself (12.2)](#test-it-yourself-122).
 
-Parts 1 to 9 are 12.1 and 12.2: I ran them, and you ran them too and they work. Parts 10 to 12 are 12.3: I ran them, and you have not yet.
+Parts 1 to 9 are 12.1 and 12.2: I ran them, and you ran them too and they work. Parts 10 to 12 are 12.3 and Parts 13 to 15 are 12.4: I ran them, and you have not yet.
 
 ### Part 1: build and run the tests (12.1 steps 1 to 4)
 
@@ -1112,4 +1468,130 @@ Docker must be running, and the build from step 46 must be current. Use one tab.
 58. **Clean up.** `-v` also removes the issuer key:
     ```bash
     docker compose -f docker/compose.scale.yml down -v
+    ```
+
+
+### Part 13: build and run the new tests (12.4 steps 1 and 2)
+
+59. **Build.** If `packages/web` stops with a Next.js security notice, run the build again: that has been the cause of the earlier "intermittent" failure, and a second run passed each time.
+    ```bash
+    pnpm build
+    ```
+60. **Run the new tests.** The tracing file needs no Redis. Expect `32 passed (32)`. Then the log and config tests: expect `47 passed | 1 skipped (48)`, or `48 passed (48)` with Redis running and `REDIS_URL=redis://localhost:6379` set:
+    ```bash
+    pnpm exec vitest run packages/server/test/tracing.test.ts
+    ```
+    ```bash
+    pnpm exec vitest run packages/server/test/log.test.ts packages/server/test/config.test.ts
+    ```
+
+### Part 14: tracing on a local server, with a tiny collector (12.4 steps 3 to 10)
+
+This part needs the build from step 59. Use three tabs: **R** runs the collector, **1** runs the server, **2** runs `curl`. Auth is off here, so no token is needed.
+
+61. **Tab R:** start a tiny collector that prints every span it receives. It stands in for Jaeger, so no Docker is needed for this part. Expect `collector listening on 4319`:
+    ```bash
+    node -e "require('http').createServer((q,r)=>{let b='';q.on('data',c=>b+=c);q.on('end',()=>{for(const rs of JSON.parse(b).resourceSpans)for(const sc of rs.scopeSpans)for(const s of sc.spans)console.log(s.name.padEnd(18),'trace',s.traceId,'parent',s.parentSpanId||'-');r.end('{}')})}).listen(4319,'127.0.0.1',()=>console.log('collector listening on 4319'))"
+    ```
+62. **Tab 1:** start the server with tracing on, and keep a copy of its output. Expect `tracing on, sending spans to http://127.0.0.1:4319 as service mcp-explorer-server instance=<your host name>`, then `server running on http://localhost:4785/mcp (stateful)`:
+    ```bash
+    MCP_SERVER_PORT=4785 AUTH_REQUIRED=0 SESSION_STORE=memory OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4319 OTEL_BSP_SCHEDULE_DELAY=200 pnpm start:http 2>&1 | tee /tmp/mcp-12-4.log
+    ```
+63. **Tab 2:** open a session. Auth is off here, so no token is needed. Set the headers, then get a session id (expect a UUID), then finish the handshake:
+    ```bash
+    H=(-H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -H 'Mcp-Protocol-Version: 2025-11-25')
+    ```
+    ```bash
+    SID=$(curl -si -X POST 'http://127.0.0.1:4785/mcp' "${H[@]}" -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}' | grep -i '^mcp-session-id:' | awk '{print $2}' | tr -d '\r'); echo "SID=[$SID]"
+    ```
+    ```bash
+    curl -s -o /dev/null -X POST 'http://127.0.0.1:4785/mcp' "${H[@]}" -H "Mcp-Session-Id: $SID" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+    ```
+64. **Tab 2:** make two calls. The first is `add` with a trace context in `params._meta`, the way an MCP client that traces its own work would send it. Expect `"text":"5"`. The second is `divide` by zero, a tool error, with no trace context:
+    ```bash
+    curl -s -X POST 'http://127.0.0.1:4785/mcp' "${H[@]}" -H "Mcp-Session-Id: $SID" -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"add","arguments":{"a":2,"b":3},"_meta":{"traceparent":"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"}}}'
+    ```
+    ```bash
+    curl -s -o /dev/null -X POST 'http://127.0.0.1:4785/mcp' "${H[@]}" -H "Mcp-Session-Id: $SID" -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"divide","arguments":{"a":1,"b":0}}}'
+    ```
+65. **Tab R:** read what the collector printed. Expect six lines (their order may differ): a `POST /mcp` for each request, and the two tool spans. The `tools/call add` line has trace `4bf92f3577b34da6a3ce929d0e0e4736`, the one you sent, and parent `00f067aa0ba902b7`. The `tools/call divide` line has a parent, which is its request's `POST /mcp` span, and it shares its trace id with that `POST /mcp` line:
+    ```
+    POST /mcp            trace <id> parent -
+    tools/call add       trace 4bf92f3577b34da6a3ce929d0e0e4736 parent 00f067aa0ba902b7
+    POST /mcp            trace <another id> parent -
+    tools/call divide    trace <id of its POST /mcp> parent <that span's id>
+    POST /mcp            trace <id of the divide call> parent -
+    POST /mcp            trace <id> parent -
+    ```
+66. **Tab 2:** find the call in the server's output by its trace id. Expect one line, the audit line, with `"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736"` and `"tool":"add"`. The request line for that call is in a different trace, so it is not found by this id. Then count the lines that carry any trace id; expect a small number (I saw 7):
+    ```bash
+    grep 4bf92f3577b34da6a3ce929d0e0e4736 /tmp/mcp-12-4.log
+    ```
+    ```bash
+    grep -c trace_id /tmp/mcp-12-4.log
+    ```
+67. **Tracing is off by default.** In tab 1 press Ctrl+C, then start the server **without** the endpoint. In tab 2 get a new session id (the header array is still set, so repeat only the second and third commands of step 63), then make the `add` call from step 64 again, `_meta` included. Expect `0` from the `grep`: no `tracing on` line, and no line with an id, even though the call carried a `traceparent`:
+    ```bash
+    MCP_SERVER_PORT=4785 AUTH_REQUIRED=0 SESSION_STORE=memory pnpm start:http 2>&1 | tee /tmp/mcp-12-4-off.log
+    ```
+    ```bash
+    grep -c -E 'trace_id|tracing on' /tmp/mcp-12-4-off.log
+    ```
+68. **A bad setting stops the server.** Press Ctrl+C in tab 1 and Ctrl+C in tab R first. Expect `Invalid configuration:` and a line that names `OTEL_EXPORTER_OTLP_ENDPOINT`, and that the `pw` you typed is not printed. Then the second address, which is not `http(s)`. Each exits with `1`:
+    ```bash
+    OTEL_EXPORTER_OTLP_ENDPOINT=http://user:pw@127.0.0.1:4319 MCP_SERVER_PORT=4785 pnpm start:http
+    ```
+    ```bash
+    OTEL_EXPORTER_OTLP_ENDPOINT=localhost:4319 MCP_SERVER_PORT=4785 pnpm start:http
+    ```
+
+### Part 15: the Docker stack with Jaeger (12.4 steps 11 to 17)
+
+Docker must be running, and the build from step 59 must be current. Use one tab. If you have your own server on port 4771 or 16686, stop it first. Run the kill test (step 73) **before** you stop Jaeger (step 74).
+
+69. **Docker: start the stack with the tracing overlay.** Docker must be running, and the build from step 59 must be current. The first time, Docker pulls the Jaeger image (about 55 MB). If you have your own server on port 4771 or 16686, stop it first. Expect `Healthy` for redis, issuer, server-a, server-b, proxy and jaeger:
+    ```bash
+    docker compose -f docker/compose.scale.yml -f docker/compose.tracing.yml up -d --wait
+    ```
+70. **Docker: make calls through the proxy.** Auth is on in this stack, so get a token first. Expect a number near 600, then a UUID, then `200` three times (the `add` with a trace context, the `divide`, and an `add` with none):
+    ```bash
+    TOKEN=$(docker compose -f docker/compose.scale.yml -f docker/compose.tracing.yml exec -T issuer node packages/server/build/auth/issuer-cli.js token --sub alice --scope "mcp:tools weather:use"); echo ${#TOKEN}
+    ```
+    ```bash
+    H=(-H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -H 'Mcp-Protocol-Version: 2025-11-25')
+    ```
+    ```bash
+    SID=$(curl -si -X POST 'http://localhost:4790/mcp' "${H[@]}" -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}' | grep -i '^mcp-session-id:' | awk '{print $2}' | tr -d '\r'); echo "SID=[$SID]"
+    ```
+    ```bash
+    curl -s -o /dev/null -X POST 'http://localhost:4790/mcp' "${H[@]}" -H "Mcp-Session-Id: $SID" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+    ```
+    ```bash
+    for body in '{"name":"add","arguments":{"a":2,"b":3},"_meta":{"traceparent":"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"}}' '{"name":"divide","arguments":{"a":1,"b":0}}' '{"name":"add","arguments":{"a":1,"b":1}}'; do curl -s -o /dev/null -w '%{http_code}\n' -X POST 'http://localhost:4790/mcp' "${H[@]}" -H "Mcp-Session-Id: $SID" -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":$body}"; done
+    ```
+71. **Docker: read the traces back from Jaeger.** Wait about 3 seconds first: the overlay sends a batch every second. This asks Jaeger's API (under `/api/v3`; the old `/api/traces` is not in this version) for the last hour of the service and prints one line per span: name, trace id, parent, instance. Expect 8 lines for these 5 requests, on `server-a`, `server-b` or both (nginx alternates). Look for `tools/call add` in trace `4bf92f3577b34da6a3ce929d0e0e4736` with parent `00f067aa0ba902b7`, and `tools/call divide` and the other `tools/call add` each sharing a trace id with a `POST /mcp`:
+    ```bash
+    curl -s "http://localhost:16686/api/v3/traces?query.service_name=mcp-explorer-server&query.start_time_min=$(date -u -v-1H +%Y-%m-%dT%H:%M:%SZ)&query.start_time_max=$(date -u -v+1H +%Y-%m-%dT%H:%M:%SZ)&query.search_depth=50" | jq -r '.result.resourceSpans[] | . as $r | .scopeSpans[].spans[] | [.name, .traceId, (.parentSpanId // "-"), ($r.resource.attributes[] | select(.key=="service.instance.id") | .value.stringValue)] | @tsv'
+    ```
+72. **Docker: the log lines match the spans.** Expect the audit line of the `add` call with its trace id, from the server that handled it. You can also open Jaeger's UI with `open http://localhost:16686`, pick the service `mcp-explorer-server` and click **Find Traces** (I did not look at the UI myself, only at its API):
+    ```bash
+    docker compose -f docker/compose.scale.yml -f docker/compose.tracing.yml logs --no-log-prefix server-a server-b | grep 4bf92f3577b34da6a3ce929d0e0e4736
+    ```
+73. **Docker: the kill test still passes with tracing on.** Run it **before** the next step, because stopping Jaeger breaks it (see Known limits: the proxy). Expect six `PASS` lines and `KILL TEST PASSED`. You may also see a line saying a server already holds a live copy and is being restarted; that is normal:
+    ```bash
+    node docker/kill-test.mjs
+    ```
+74. **Docker: a collector that is down does not break requests.** Stop Jaeger, make three more calls, and wait for the warning, which can take 10 to 20 seconds because the exporter retries first. Expect `200` three times, and then, from each server that handled a call, **one** short line such as `tracing: getaddrinfo ENOTFOUND jaeger instance=server-a`, with no `req`, `session` or `trace_id` on it. Do not run the kill test after this step:
+    ```bash
+    docker compose -f docker/compose.scale.yml -f docker/compose.tracing.yml stop jaeger
+    ```
+    ```bash
+    for i in 1 2 3; do curl -s -o /dev/null -w '%{http_code}\n' -X POST 'http://localhost:4790/mcp' "${H[@]}" -H "Mcp-Session-Id: $SID" -d '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"add","arguments":{"a":1,"b":1}}}'; sleep 1.2; done
+    ```
+    ```bash
+    docker compose -f docker/compose.scale.yml -f docker/compose.tracing.yml logs --no-log-prefix server-a server-b | grep 'tracing:'
+    ```
+75. **Docker: clean up.** `-v` also removes the issuer key:
+    ```bash
+    docker compose -f docker/compose.scale.yml -f docker/compose.tracing.yml down -v
     ```
