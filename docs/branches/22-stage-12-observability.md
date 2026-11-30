@@ -1,6 +1,6 @@
 # #22 — Stage 12: observability (`22-stage-12-observability`)
 
-**Status:** in progress. Step 12.1 is built, tested by you, committed and pushed. Step 12.2 is built and tested by you (see its "Test it yourself" section). Steps 12.3 to 12.5 are planned, nothing built. Plan: [docs/plans/stage-12-observability.md](../plans/stage-12-observability.md).
+**Status:** in progress. Steps 12.1 and 12.2 are built, tested by you, committed and pushed. Step 12.3 is built and committed, and waits for your test run (see its "Test it yourself" section). Steps 12.4 and 12.5 are planned, nothing built. Plan: [docs/plans/stage-12-observability.md](../plans/stage-12-observability.md).
 
 Stage 12 makes the server something you can **watch** (logs, health, metrics, traces) and something you can **stop cleanly**. Today its only window is plain text on stderr, with nothing that says which session a line belongs to.
 
@@ -10,7 +10,7 @@ Stage 12 makes the server something you can **watch** (logs, health, metrics, tr
 |---|---|---|
 | 12.1 | Structured logs: every line carries `req`, `session`, `sub` and `instance` | Built and tested by you; committed and pushed |
 | 12.2 | `/healthz` and `/readyz` on an admin port, compose healthchecks | Built; 342 passed and 22 skipped without Redis, 364 of 364 with Redis; tested by you |
-| 12.3 | `/metrics` with a fixed set of labels | Planned |
+| 12.3 | `/metrics` with a fixed set of labels | Built; waiting for your test run |
 | 12.4 | OpenTelemetry traces | Planned |
 | 12.5 | Graceful shutdown | Planned |
 
@@ -103,7 +103,15 @@ One session on a temporary server with `LOG_FORMAT=json LOG_LEVEL=debug INSTANCE
 
 ### New packages
 
-None. `node:async_hooks`, `node:crypto` and `node:os` are built into Node. Steps 12.3 and 12.4 add `prom-client` and the OpenTelemetry packages, and each is explained there.
+None. `log.ts` imports three things that are built into Node:
+
+| Import | What it is for here |
+|---|---|
+| `AsyncLocalStorage` from `node:async_hooks` | The request context: a value that follows an async call, so a log line deep in a tool handler can read the request's `req`, `session` and `sub`. It is explained under How. |
+| `randomBytes` from `node:crypto` | `newRequestId()`: 4 random bytes written as 8 hex characters, the `req` of one request. It is short enough to read, and random, so ids need no counter and no state shared between instances. |
+| `hostname` from `node:os` | The default `INSTANCE_ID`, so a line says which machine wrote it when nothing is set. |
+
+Step 12.3 added `@prometheus-io/client` (explained there), and step 12.4 adds the OpenTelemetry packages.
 
 ### Test it yourself (12.1)
 
@@ -305,7 +313,13 @@ In the Docker stack, with Redis stopped, `docker compose ps` showed both servers
 
 ### New packages
 
-None. The listener uses `hono` and `@hono/node-server`, which the MCP server already uses, and the Redis check uses the `ioredis` client from 11.2.
+None. Everything it uses is already in the project:
+
+| Import | What it is for here |
+|---|---|
+| `Hono` from `hono` | Builds the small admin app: the two routes, and a `404` for every other path. |
+| `serve` from `@hono/node-server` | Opens the listener on `ADMIN_PORT`, in the same process as the MCP listener. |
+| the `ioredis` client from 11.2 | Sends the `PING` that `/readyz` uses. It is the same client the session store uses, so the check tests the connection the sessions depend on. |
 
 ### Test it yourself (12.2)
 
@@ -461,13 +475,287 @@ Use two terminal tabs, on Node 24 (`nvm use 24.22.2`), from the repo root. I ran
     docker compose -f docker/compose.scale.yml down -v
     ```
 
+## 12.3 Metrics
+
+### What
+
+This step brings a package, five names imported from it and several new terms (scrape, label, cardinality and others). Each one is explained, with what it is for and where it is used, under [New names and terms](#new-names-and-terms-123).
+
+- **`src/metrics.ts` (new):** one registry of counters and timings, from `@prometheus-io/client`. Nine metrics of ours, plus the library's own process metrics (CPU, memory, event-loop lag):
+
+  | Metric | Type | Labels | What it counts |
+  |---|---|---|---|
+  | `mcp_http_requests_total` | counter | `method`, `status_class` | Every request on the MCP port, whatever the path |
+  | `mcp_http_request_duration_seconds` | histogram | `method`, `status_class` | Time until the response is **ready** (see Known limits: not the tool's run time) |
+  | `mcp_tool_calls_total` | counter | `tool`, `outcome` | Tool calls that reached a handler, `ok` or `error` |
+  | `mcp_tool_call_duration_seconds` | histogram | `tool` | How long the tool itself took |
+  | `mcp_sessions_active` | gauge | none | Sessions with live objects in this process |
+  | `mcp_session_rebuilds_total` | counter | none | Sessions rebuilt here from a record another instance saved |
+  | `mcp_store_unavailable_total` | counter | none | Requests answered `503` because the session store was away |
+  | `mcp_refusals_total` | counter | `reason` | Requests refused before any tool ran: `unauthorized` (401), `forbidden` (403), `too_large` (413), `rate_limited` (429) |
+  | `mcp_stream_events_total` | counter | `kind` | Stream events saved for resuming (`stored`) and sent again on a reconnect (`replayed`) |
+
+- **`GET /metrics` on the admin port**, next to `/healthz` and `/readyz`. There is no new setting: it is on whenever `ADMIN_PORT` is set. The answer is the text format a Prometheus scraper reads, with `Cache-Control: no-store`.
+- **Not changed:** the MCP port (`/metrics` there is `404`, like any unknown path) and `src/audit.ts`.
+
+### Why
+
+- **Logs and metrics answer different questions.** A log line says what happened to one session. A metric says how often, how fast and how many failed across all of them, and it costs the same however many requests there are.
+- **Cardinality is the rule that matters.** Every distinct set of label values is its own time series that the scraper stores for as long as it keeps data. A label built from client input lets one caller create millions of series and take the metrics system down. A caller can send any tool name, so a label of `tool="made_up_1"`, `made_up_2`, and so on would do exactly that. So every label here comes from a small fixed set, and anything outside it becomes `other`:
+  - `tool` takes a name from a list in the code (`KNOWN_TOOLS`), else `other`.
+  - `method` takes one of seven HTTP methods, else `other`.
+  - `status_class` is `1xx` to `5xx`, `outcome` is `ok` or `error`, and `reason` and `kind` are the fixed words in the table.
+  - A session id, the caller's `sub`, a token and the request path are never labels.
+- **The admin port again (D6).** Names, counts and process details are useful to an attacker too, so `/metrics` stays off the MCP port and on `127.0.0.1` by default.
+- **Per instance.** Each process counts only what it handled. A total across instances is the scraper's job (summing them); this project does not run one.
+
+### How
+
+```mermaid
+flowchart LR
+  R[Request on the MCP port] --> MW["Request middleware: after the response is ready, count method and status class"]
+  MW --> REF{"401, 403, 413 or 429?"}
+  REF -- yes --> RC["mcp_refusals_total"]
+  T["tools/call reaches a handler"] --> AU["Audit sink: tool name, outcome, ms"]
+  AU --> TC["mcp_tool_calls_total and the duration"]
+  H["rebuilt, 503, event stored or replayed"] --> CT["their own counters"]
+  S[Scraper or curl] --> AD["Admin port: GET /metrics"]
+  AD --> REG["registry.metrics(): the text"]
+```
+
+1. **One registry per server.** `createMetrics()` makes its own `Registry` and not the library's global one, so two servers in one test process do not share counters.
+2. **Requests.** The request middleware from 12.1 already wraps every request. After the response is ready it counts one request with two labels, and adds a refusal when the status is `401`, `403`, `413` or `429`. The refusal reason comes from the status code only, so a `403` covers a foreign Origin, a missing scope, and a session that belongs to another caller.
+3. **Tool calls.** The audit wrapper already sees every call that reaches a handler, so `http.ts` gives it a sink that writes the audit line and counts the call. `audit.ts` itself did not change. A call the scope guard refuses never gets this far, and is counted as a `403` refusal.
+4. **The `tool` label.** The name goes through `toolLabel()`, which returns it only if it is in `KNOWN_TOOLS`. A test lists the tools over `tools/list` and fails if the list and the allow-list differ, so a new tool cannot silently become `other`.
+5. **Sessions.** `mcp_sessions_active` is a gauge that reads `sessions.size` when it is scraped, so it is always the real count and nothing has to remember to decrement it.
+6. **Rebuilds, outages and stream events** are counted where the code already logs them: the "rebuilt from the store" line, the `503` for a store outage, and the event store (which gets a small optional hook, so counting does not need `EVENT_STORE_DEBUG`).
+7. **Fixed sets start at 0.** Refusals, stream events, and every tool with both outcomes are created at 0. A graph then shows "none yet" and `rate()` works from the first event. It also means 50 made-up tool names add no series at all.
+8. **The route.** `GET /metrics` returns `registry.metrics()` with the library's content type (`text/plain; version=0.0.4; charset=utf-8`). If rendering fails, the answer is `500` with no body: the text of a library error is not for callers.
+
+### Example, from a real run
+
+Local server with `ADMIN_PORT=4787`, memory store. I opened a session, called `add` twice, called `divide` by zero, called a made-up tool name, and sent one bad request with no session. This is what `/metrics` said (the `_bucket` lines are left out):
+
+```
+mcp_http_requests_total{method="POST",status_class="2xx"} 6
+mcp_http_requests_total{method="POST",status_class="4xx"} 1
+mcp_tool_calls_total{tool="add",outcome="ok"} 2
+mcp_tool_calls_total{tool="divide",outcome="error"} 1
+mcp_tool_calls_total{tool="other",outcome="error"} 1
+mcp_tool_call_duration_seconds_count{tool="add"} 2
+mcp_sessions_active 1
+mcp_session_rebuilds_total 0
+mcp_store_unavailable_total 0
+mcp_refusals_total{reason="unauthorized"} 0
+mcp_stream_events_total{kind="stored"} 0
+```
+
+The six `2xx` are `initialize`, `initialized` and four tool calls. The response headers were `content-type: text/plain; version=0.0.4; charset=utf-8` and `cache-control: no-store`. The whole output had 38 metric families, 9 of them ours and the rest the library's.
+
+### Proof
+
+- **24 new tests** in [`test/metrics.test.ts`](../../packages/server/test/metrics.test.ts): 22 run without Redis, and the 2 real-Redis ones are skipped without `REDIS_URL`.
+  - 3 test the label helpers, and 9 test the registry with no server: counts and durations, refusals by status, tool calls, that 50 made-up names add no series, that fixed sets start at 0, the gauge, that two registries stay apart, the library metrics, and events counted without the debug log.
+  - 3 test the admin route: it is `404` unless given a source, it serves the text with its content type and `no-store`, and a render error is a `500` with no body.
+  - 7 start the real compiled server:
+    - a known mix of calls and the session gauge going down after `DELETE`;
+    - 50 made-up tool names add no series and appear nowhere in the output;
+    - `/metrics` is `404` on the MCP port, and 20 made-up paths are 20 counts in one series;
+    - a too-large body and requests over the rate limit are counted;
+    - with auth on, a `401` and a `403` are counted, and neither the token, the session id, the caller's `sub` nor a made-up name appears anywhere in the output, and the label names on our metrics are the fixed list;
+    - events saved for resuming are counted;
+    - the server lists exactly the tools in `KNOWN_TOOLS`.
+  - 2 use real Redis: a session rebuilt on the instance that did not open it is counted, and a request answered `503` because Redis was cut (through the TCP forwarder from 12.2) is counted. The first needs two servers on one Redis.
+- **Mutation checks.** I broke the code 7 ways, rebuilt each time, and ran the file. Each break made the tests I expected fail, and the files were restored from a copy with matching checksums:
+
+  | Break | Tests that failed |
+  |---|---|
+  | The request middleware no longer counts | 5 |
+  | Tool calls no longer counted (plain audit sink) | 4 |
+  | The `tool` label is not clamped | 3 |
+  | A rebuild is not counted | 1 |
+  | A store outage is not counted | 1 |
+  | Stored events are not counted | 2 |
+  | `/metrics` not given to the admin app | 8 |
+
+- **Two mistakes in my own tests, fixed.** The path test forgot that my earlier probe had already created the `GET 4xx` series. The auth test read the body of a refused call, which is empty.
+- **No flakiness in the file:** 8 of 8 runs in parallel passed, with Redis.
+- **By hand**, with the output above, and the slow-tool check in Known limits.
+- **Full suite:** `pnpm test` gave 364 passed and 24 skipped without Redis, and 388 of 388 with `REDIS_URL` set (Redis 7). That is 22 passed and 2 skipped more than after 12.2 (342 passed and 22 skipped), which is the 24 new tests.
+- **A stalled machine failed other tests.** Earlier full runs happened while the machine was stalled (load average up to about 99, and test files taking about 1000 seconds), and a different unrelated test failed in each run. The five files that failed (`http-guards`, `http`, `log`, `metrics` and `redis-sessions`) each passed on their own, one at a time, once the load fell to about 20. The two full runs above started at a load of about 15 to 18. I put the cause down to the machine and not the code, as in 11.3, but I did not trace each stalled failure to one line.
+- **In Docker** (the five-container stack, auth on). I got a token from the issuer, opened a session through the proxy on port 4790 and made six calls: `add` four times, `divide` by zero, and a made-up tool name.
+  - The servers counted `add` ok 4 and `divide` error 1. The made-up name was refused with `403`, because an unknown tool needs a scope nobody has, so it shows under `mcp_refusals_total{reason="forbidden"}` and not under `other`. A request with no token counted as `unauthorized`.
+  - `/metrics` through the proxy port was `404`. From the Mac, port 4771 refused the connection, because the admin port is not published. Inside a container it answered.
+  - All ten requests of that run went to `server-a`, so `server-b` showed no traffic. I did not look into why.
+  - The kill test passed. Afterwards the surviving instance, `server-b`, showed `mcp_session_rebuilds_total 1`, `get_home_weather` ok 1 and `mcp_sessions_active 1`. The test had restarted `server-a`, so its counters were back at 0.
+  - Each container showed 42 metric families: our 9 and 33 from the library.
+
+### Known limits
+
+- **`mcp_http_request_duration_seconds` stops when the response starts, not when the tool finishes.** I measured it: a `get_weather` call against a fake upstream that waits 1.5 seconds took 1.54 seconds by `curl`, the tool histogram recorded 1.538 seconds, and the HTTP histogram recorded 5 milliseconds. A streamed reply starts early. So "how long did tool calls take" is `mcp_tool_call_duration_seconds`, and the HTTP histogram is for the time to start answering.
+- **Tool durations are whole milliseconds.** They come from the audit line's `ms`, so a very fast call shows as 0.001 or 0 seconds.
+- **Per instance, no totals.** Counters also start from 0 when a process restarts; a scraper's `rate()` is built for that.
+- **`mcp_sessions_active` counts live objects in this process**, not session records in Redis. A session another instance holds is not counted here until this one rebuilds it.
+- **A `403` is one bucket.** It covers a foreign Origin, an insufficient scope and a session that belongs to another caller. The log and audit lines say which.
+- **The admin port has no auth, on purpose** (D6), and `/metrics` is on it. The output holds names, counts and process details. Keep the port on `127.0.0.1` or a private network.
+- **No Prometheus server was run.** The output was read with `curl`. I did not point a real scraper at it.
+- **Library metrics differ by platform.** The library's README says some memory and file-descriptor metrics are only available on Linux, so the Docker containers can show families that a Mac run does not. I counted 38 families on the Mac and 42 in the Docker containers: the same 9 of ours, and 33 library families against 29.
+- **Not tested:** `/metrics` in stateless mode (the gauge would always read 0, because stateless keeps no sessions), and an IPv6 `ADMIN_HOST`.
+- **Node 22 or newer.** `@prometheus-io/client` needs Node `^22 || ^24 || >=26`. CI pins 24.22.2. The machine also has Node 20.19.5 installed, which this package does not support.
+
+### New packages
+
+| Package | Version | What it is | Why we use it | Where |
+|---|---|---|---|---|
+| `@prometheus-io/client` | 0.16.1 | The Prometheus project's own client library for Node.js: `Counter`, `Gauge` and `Histogram` objects, a `Registry` that holds them, and `registry.metrics()`, which writes everything in the text format a Prometheus scraper reads. | Metrics are a pull model: the server only keeps the numbers and answers `GET /metrics`, and nothing else has to run. Writing the text format and histogram buckets by hand would be easy to get subtly wrong. | `packages/server`, imported only in `src/metrics.ts` |
+
+- **It replaces `prom-client`.** The plan chose `prom-client` 15.1.3. `pnpm add` printed `deprecated`, and `npm view` says "prom-client has been replaced by @prometheus-io/client". The README of the new package says it was previously published as `prom-client`. I unpacked both and compared them: the same files and classes, and only additive differences in the type definitions.
+- **The cost:** it is version 0.16.1, so pre-1.0, and it was first published on 2026-08-21. It needs Node 22 or newer.
+- **The names we import from it** (`Counter`, `Gauge`, `Histogram`, `Registry`, `collectDefaultMetrics`) are explained one by one under [New names and terms](#new-names-and-terms-123).
+- **Its own dependencies** are `@opentelemetry/api` and `tdigest`. `@opentelemetry/api` is the small API package that step 12.4 uses for traces, and it does nothing on its own until an SDK is set up.
+
+### New names and terms (12.3)
+
+**The import line**, in [`src/metrics.ts`](../../packages/server/src/metrics.ts):
+
+```ts
+import { Counter, Gauge, Histogram, Registry, collectDefaultMetrics } from '@prometheus-io/client';
+```
+
+Everything in the library that this project uses is in that one line, and it is imported in that one file only.
+
+| Name | What it is | What we use it for | From the real output |
+|---|---|---|---|
+| `Counter` | A number that only goes up, and starts again at 0 when the process restarts. `.inc()` adds 1. | Counting events: requests, tool calls, refusals, rebuilds, store outages and stream events (6 counters). A scraper turns a counter into "per second" with `rate()`, and knows a restart is a reset, not a fall. | `mcp_tool_calls_total{tool="add",outcome="ok"} 4` |
+| `Gauge` | A number that goes up and down: a current level, not a running total. | `mcp_sessions_active`. It has a `collect()` function, which the library runs when `/metrics` is read. Ours sets the gauge to `sessions.size` at that moment, so it cannot drift away from the real map of sessions, and no code has to remember to subtract when a session closes. | `mcp_sessions_active 1` |
+| `Histogram` | Durations sorted into buckets. For each limit (0.005 s, 0.01 s, up to 10 s, then "everything") it counts how many were at or under it, and it also keeps the total time and the count. | Request and tool-call times (2 histograms). One "last duration" number would hide the slow calls. With buckets a scraper can work out the average (sum divided by count) and a percentile such as p95, across every instance. We pass no `buckets`, so the library's defaults are used. | `mcp_tool_call_duration_seconds_bucket{le="0.005",tool="add"} 4`, then `_sum` and `_count` |
+| `Registry` | The container that holds the metrics and writes them out as text. `registry.metrics()` is the text and `registry.contentType` is the header that goes with it. | `createMetrics()` makes its own, so two servers in one test process do not share counters, and giving a metric the same name twice cannot throw. `GET /metrics` returns `registry.metrics()`. | the whole `/metrics` answer |
+| `collectDefaultMetrics` | A function that adds the metrics the Prometheus project recommends for any program: CPU time, memory, open file descriptors, event-loop lag, garbage collection and the Node version. | A slow server is often the machine and not our code, and these come with no work from us. They are read at scrape time. We pass `{ register: registry }` so they land in our registry and not the library's global one. `createMetrics({ defaultMetrics: false })` leaves them out. That adds 29 families on the Mac and 33 in Docker. | `process_resident_memory_bytes 116744192`, `nodejs_eventloop_lag_seconds 0` |
+
+The package also has a `Summary` type, which this project does not use.
+
+**Terms and names of our own:**
+
+| Term | What it is | Why it is here |
+|---|---|---|
+| **Prometheus** | An open-source metrics system. Nothing is sent to it: it asks each server for its numbers on a timer and stores them as a series over time. | It explains the shape of this step. The server only keeps numbers and answers `GET /metrics`, and nothing else has to run. We did not run a Prometheus server (see Known limits). |
+| **Scrape and the text format** | One scrape is one `GET /metrics`. The answer is plain text: a `# HELP` line (what the metric means), a `# TYPE` line (counter, gauge or histogram), then one line per series. | Any scraper, or `curl`, can read it. The same lines are in the example above. |
+| **Metric, label and series** | A metric is a name, such as `mcp_tool_calls_total`. A label is a key and value on it, such as `tool="add"`. Each distinct combination of labels is one series, and the scraper stores each one separately. | Labels let one metric be split by tool and outcome, so there is no separate metric name for each. |
+| **Cardinality** | How many series there are. | It is the reason for the next two rows. A label taken from client input, such as a tool name the caller made up, would let one caller create series without limit. |
+| **`KNOWN_TOOLS` and `other`** ([metrics.ts:21](../../packages/server/src/metrics.ts)) | The list of tool names the server registers, and the rule that any other name is counted as `other`. `toolLabel()` and `methodLabel()` apply it. | It keeps the `tool` label to a fixed set. A test lists the tools over `tools/list` and fails if the list and `KNOWN_TOOLS` differ, so a new tool cannot silently become `other`. |
+| **Status class** (`statusClass()`) | `404` becomes `4xx`, `503` becomes `5xx`. | Five classes, not one series per status code. |
+| **Fixed sets start at 0** | Refusals, stream events and every tool with both outcomes are created with the value 0 before anything happens. | A graph then shows "none yet" and not "no data", and `rate()` works from the first event. |
+| **Metric names** | `_total` ends a counter's name and `_seconds` ends a time, as in `mcp_http_requests_total`. | This is the Prometheus naming convention. The package's README points to its guidance at prometheus.io/docs/practices/naming. |
+| **`createMetrics()` and `Metrics`** ([metrics.ts:55](../../packages/server/src/metrics.ts)) | The one function that builds the registry and the nine metrics, and returns small methods: `request()`, `toolCall()`, `sessionRebuilt()`, `storeUnavailable()`, `streamEvent()`, plus `render` and `contentType`. | `http.ts` calls these at places that already log the same event (for example [http.ts:364](../../packages/server/src/http.ts) for each finished request), so no counting code is spread through the handlers. |
+| **`MetricsSource`** ([admin.ts:23](../../packages/server/src/admin.ts)) | A small type: a `contentType` and a `render()` that returns the text. | The admin app serves `/metrics` from this and does not import the library. A test can hand it fake text, and a render error becomes a `500` with no body. |
+| **`onEvent`** ([event-store.ts:194](../../packages/server/src/event-store.ts)) | An optional callback on the event store, called each time an event is saved (`stored`) and each time one is sent again (`replayed`). | It lets a counter follow the events without the debug log being on, and the event store does not import the metrics code. |
+| **`paths`** ([admin.ts:132](../../packages/server/src/admin.ts)) | An option of `startAdminServer`: the list of paths to print in the start-up line. | So the start-up line lists every route the admin app serves: `http.ts` passes `/healthz`, `/readyz` and `/metrics`. Before 12.3 the list was fixed at the first two. It changes the log line and nothing else. |
+
+A real piece of the text format, from a server after four `add` calls:
+
+```
+# HELP mcp_tool_calls_total Tool calls that reached a handler, by tool and outcome.
+# TYPE mcp_tool_calls_total counter
+mcp_tool_calls_total{tool="add",outcome="ok"} 4
+```
+
+### Test it yourself (12.3)
+
+Use two terminal tabs, on Node 24 (`nvm use 24.22.2`), from the repo root. Tab 1 runs the server and tab 2 runs `curl`. I ran steps 1 to 7 myself, with the server started as `node build/http.js` and not `pnpm start:http`. I ran steps 8 to 13, the Docker ones, as one bash script with the same commands, and did not type them into zsh. You have not run any of them yet.
+
+1. **Build.** If `packages/web` stops with a Next.js security notice, run the build again: that has been the cause of the earlier "intermittent" failure, and a second run passed each time.
+   ```bash
+   pnpm build
+   ```
+2. **Run the new tests.** Expect `22 passed | 2 skipped (24)`. With Redis running and `REDIS_URL=redis://localhost:6379` set, expect `24 passed (24)`:
+   ```bash
+   pnpm exec vitest run packages/server/test/metrics.test.ts
+   ```
+3. **Tab 1:** start a server with the admin port on. Expect `admin endpoints on http://127.0.0.1:4771 (/healthz, /readyz, /metrics)`:
+   ```bash
+   MCP_SERVER_PORT=4785 ADMIN_PORT=4771 AUTH_REQUIRED=0 SESSION_STORE=memory pnpm start:http
+   ```
+4. **Tab 2:** open a session and make a few calls. Set the headers and get a session id first, as in the 12.1 steps. Then run these three, one after the other. The last one is a tool name that does not exist:
+   ```bash
+   H=(-H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -H 'Mcp-Protocol-Version: 2025-11-25')
+   ```
+   ```bash
+   SID=$(curl -si -X POST 'http://127.0.0.1:4785/mcp' "${H[@]}" -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}' | grep -i '^mcp-session-id:' | awk '{print $2}' | tr -d '\r'); echo "SID=[$SID]"
+   ```
+   ```bash
+   curl -s -o /dev/null -X POST 'http://127.0.0.1:4785/mcp' "${H[@]}" -H "Mcp-Session-Id: $SID" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+   ```
+   ```bash
+   for body in '{"name":"add","arguments":{"a":2,"b":3}}' '{"name":"add","arguments":{"a":1,"b":1}}' '{"name":"divide","arguments":{"a":1,"b":0}}' '{"name":"made_up_tool_1","arguments":{}}'; do curl -s -o /dev/null -X POST 'http://127.0.0.1:4785/mcp' "${H[@]}" -H "Mcp-Session-Id: $SID" -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":$body}"; done
+   ```
+5. **Tab 2:** read the counts, leaving out everything that is 0. Expect `add` ok 2, `divide` error 1, `other` error 1, 6 POSTs with `2xx` and 1 with `4xx` only if you also sent a bad request, and `mcp_sessions_active 1`:
+   ```bash
+   curl -s 'http://127.0.0.1:4771/metrics' | grep -E '^mcp_(tool_calls_total|http_requests_total|sessions_active)' | grep -v ' 0$'
+   ```
+6. **Tab 2:** send 50 more made-up tool names, then count the `other` series. Expect `other` error 51, and no `made_up` anywhere in the output:
+   ```bash
+   for i in $(seq 1 50); do curl -s -o /dev/null -X POST 'http://127.0.0.1:4785/mcp' "${H[@]}" -H "Mcp-Session-Id: $SID" -d "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"made_up_tool_$i\",\"arguments\":{}}}"; done
+   ```
+   ```bash
+   curl -s 'http://127.0.0.1:4771/metrics' | grep -E 'tool="other"' ; curl -s 'http://127.0.0.1:4771/metrics' | grep -c made_up
+   ```
+7. **Tab 2:** check that `/metrics` is not on the MCP port. Expect `404`, and then `404` for the admin port's `/mcp`:
+   ```bash
+   curl -s -o /dev/null -w '%{http_code}\n' 'http://127.0.0.1:4785/metrics'
+   ```
+   ```bash
+   curl -s -o /dev/null -w '%{http_code}\n' 'http://127.0.0.1:4771/mcp'
+   ```
+8. **Docker: start the stack.** Docker must be running, and the build from step 1 must be current. If you have your own server on port 4771, stop it first. Expect `Healthy` for redis, issuer, server-a, server-b and proxy:
+   ```bash
+   docker compose -f docker/compose.scale.yml up -d --wait
+   ```
+9. **Docker: make calls through the proxy.** Auth is on in this stack, so get a token first. Expect a number near 600, then a UUID, then `200` five times (four `add` calls and the `divide`) and `403` for the made-up name:
+   ```bash
+   TOKEN=$(docker compose -f docker/compose.scale.yml exec -T issuer node packages/server/build/auth/issuer-cli.js token --sub alice --scope "mcp:tools weather:use"); echo ${#TOKEN}
+   ```
+   ```bash
+   H=(-H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -H 'Mcp-Protocol-Version: 2025-11-25')
+   ```
+   ```bash
+   SID=$(curl -si -X POST 'http://localhost:4790/mcp' "${H[@]}" -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}' | grep -i '^mcp-session-id:' | awk '{print $2}' | tr -d '\r'); echo "SID=[$SID]"
+   ```
+   ```bash
+   curl -s -o /dev/null -X POST 'http://localhost:4790/mcp' "${H[@]}" -H "Mcp-Session-Id: $SID" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+   ```
+   ```bash
+   for body in '{"name":"add","arguments":{"a":2,"b":3}}' '{"name":"add","arguments":{"a":1,"b":1}}' '{"name":"add","arguments":{"a":4,"b":4}}' '{"name":"add","arguments":{"a":5,"b":5}}' '{"name":"divide","arguments":{"a":1,"b":0}}' '{"name":"made_up_tool_1","arguments":{}}'; do curl -s -o /dev/null -w '%{http_code}\n' -X POST 'http://localhost:4790/mcp' "${H[@]}" -H "Mcp-Session-Id: $SID" -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":$body}"; done
+   ```
+10. **Docker: read the counts inside each server.** The admin port is not published, so ask from inside. nginx may send everything to one server, so look at both. Added together, expect `add` ok 4, `divide` error 1, a `forbidden` refusal of 1, and `POST` `2xx` 7 (`initialize`, `initialized` and five tool calls). `mcp_sessions_active 1` is on the server that holds the session:
+    ```bash
+    for s in server-a server-b; do echo "== $s"; docker compose -f docker/compose.scale.yml exec -T $s wget -qO- 'http://127.0.0.1:4771/metrics' | grep -E '^mcp_(tool_calls_total|http_requests_total|sessions_active|refusals_total)' | grep -v ' 0$'; done
+    ```
+11. **Docker: `/metrics` is private.** From the Mac, port 4771 is not published, so expect `000`. Through the proxy, `/metrics` is not an MCP path, so expect `404`:
+    ```bash
+    curl -s -m 2 -o /dev/null -w '%{http_code}\n' 'http://127.0.0.1:4771/metrics'
+    ```
+    ```bash
+    curl -s -o /dev/null -w '%{http_code}\n' 'http://localhost:4790/metrics'
+    ```
+12. **Docker: a failover is counted.** Run the kill test. Expect six `PASS` lines and `KILL TEST PASSED`. Then read the counts again. The instance that survived shows `mcp_session_rebuilds_total 1` and a `get_home_weather` call. The instance the test stopped and restarted shows nothing, because its counters started again at 0:
+    ```bash
+    node docker/kill-test.mjs
+    ```
+    ```bash
+    for s in server-a server-b; do echo "== $s"; docker compose -f docker/compose.scale.yml exec -T $s wget -qO- 'http://127.0.0.1:4771/metrics' | grep -E '^mcp_(session_rebuilds_total|tool_calls_total|sessions_active)' | grep -v ' 0$'; done
+    ```
+13. **Docker: clean up.** `-v` also removes the issuer key:
+    ```bash
+    docker compose -f docker/compose.scale.yml down -v
+    ```
+
 ## Try it end to end
 
-Steps 12.1 and 12.2 exist so far. This section grows with each step, and the full run-through comes with 12.5.
+Steps 12.1 to 12.3 exist so far. This section grows with each step, and the full run-through comes with 12.5. Parts 1 to 6 are 12.1, Parts 7 to 9 are 12.2 and Parts 10 to 12 are 12.3. Each step's own "Test it yourself" section has the same commands, with the reasoning around them.
 
 Use **two terminal tabs**, or three where a part says so. Tab 1 runs the server, on Node 24 (`nvm use 24.22.2`). Tab 2 sends requests with `curl`. Run every command from the repo root. Each part says which tab to use, what to type and what you should see, and names the matching steps in [Test it yourself (12.1)](#test-it-yourself-121) or [Test it yourself (12.2)](#test-it-yourself-122).
 
-Parts 1 to 9 are 12.1 and 12.2: I ran them, and you ran them too and they work.
+Parts 1 to 9 are 12.1 and 12.2: I ran them, and you ran them too and they work. Parts 10 to 12 are 12.3: I ran them, and you have not yet.
 
 ### Part 1: build and run the tests (12.1 steps 1 to 4)
 
@@ -724,6 +1012,104 @@ Docker must be running, and the build from step 1 must be current. Use one tab.
     docker compose -f docker/compose.scale.yml logs --no-log-prefix server-a server-b | grep "readiness:"
     ```
 45. **Clean up.** `-v` also removes the issuer key:
+    ```bash
+    docker compose -f docker/compose.scale.yml down -v
+    ```
+
+### Part 10: build and run the new tests (12.3 steps 1 and 2)
+
+46. **Any tab:** build. If `packages/web` stops with a Next.js security notice, run it again. That has been the cause of the earlier "intermittent" failure, and a second run passed each time:
+    ```bash
+    pnpm build
+    ```
+47. **Any tab:** run the 12.3 tests. Expect `22 passed | 2 skipped (24)`. With Redis running and `REDIS_URL=redis://localhost:6379` set, expect `24 passed (24)`:
+    ```bash
+    pnpm exec vitest run packages/server/test/metrics.test.ts
+    ```
+
+### Part 11: counting on a local server (12.3 steps 3 to 7)
+
+This part needs the build from step 46. Use tab 1 for the server and tab 2 for `curl`. Auth is off here, so no token is needed.
+
+48. **Tab 1:** start a server with the admin port on. Expect `admin endpoints on http://127.0.0.1:4771 (/healthz, /readyz, /metrics)`:
+    ```bash
+    MCP_SERVER_PORT=4785 ADMIN_PORT=4771 AUTH_REQUIRED=0 SESSION_STORE=memory pnpm start:http
+    ```
+49. **Tab 2:** open a session and make four calls. The last tool name does not exist:
+    ```bash
+    H=(-H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -H 'Mcp-Protocol-Version: 2025-11-25')
+    ```
+    ```bash
+    SID=$(curl -si -X POST 'http://127.0.0.1:4785/mcp' "${H[@]}" -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}' | grep -i '^mcp-session-id:' | awk '{print $2}' | tr -d '\r'); echo "SID=[$SID]"
+    ```
+    ```bash
+    curl -s -o /dev/null -X POST 'http://127.0.0.1:4785/mcp' "${H[@]}" -H "Mcp-Session-Id: $SID" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+    ```
+    ```bash
+    for body in '{"name":"add","arguments":{"a":2,"b":3}}' '{"name":"add","arguments":{"a":1,"b":1}}' '{"name":"divide","arguments":{"a":1,"b":0}}' '{"name":"made_up_tool_1","arguments":{}}'; do curl -s -o /dev/null -X POST 'http://127.0.0.1:4785/mcp' "${H[@]}" -H "Mcp-Session-Id: $SID" -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":$body}"; done
+    ```
+50. **Tab 2:** read the counts, leaving out everything that is 0. Expect `add` ok 2, `divide` error 1, `other` error 1, six `POST` requests with `2xx`, and `mcp_sessions_active 1`:
+    ```bash
+    curl -s 'http://127.0.0.1:4771/metrics' | grep -E '^mcp_(tool_calls_total|http_requests_total|sessions_active)' | grep -v ' 0$'
+    ```
+51. **Tab 2:** send 50 more made-up tool names. The names all land in one `other` series, so expect `other` error 51 and a count of `0` for `made_up` in the whole output:
+    ```bash
+    for i in $(seq 1 50); do curl -s -o /dev/null -X POST 'http://127.0.0.1:4785/mcp' "${H[@]}" -H "Mcp-Session-Id: $SID" -d "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"made_up_tool_$i\",\"arguments\":{}}}"; done
+    ```
+    ```bash
+    curl -s 'http://127.0.0.1:4771/metrics' | grep -E 'tool="other"'; curl -s 'http://127.0.0.1:4771/metrics' | grep -c made_up
+    ```
+52. **Tab 2:** check that `/metrics` is not on the MCP port. Expect `404`, and then `404` for `/mcp` on the admin port. Then press Ctrl+C in tab 1:
+    ```bash
+    curl -s -o /dev/null -w '%{http_code}\n' 'http://127.0.0.1:4785/metrics'
+    ```
+    ```bash
+    curl -s -o /dev/null -w '%{http_code}\n' 'http://127.0.0.1:4771/mcp'
+    ```
+
+### Part 12: the Docker stack (12.3 steps 8 to 13)
+
+Docker must be running, and the build from step 46 must be current. Use one tab. If you have your own server on port 4771, stop it first.
+
+53. **Start the stack.** Expect `Healthy` for redis, issuer, server-a, server-b and proxy:
+    ```bash
+    docker compose -f docker/compose.scale.yml up -d --wait
+    ```
+54. **Make calls through the proxy.** Auth is on in this stack, so get a token first. Expect a number near 600, then a UUID, then `200` five times (four `add` calls and the `divide`) and `403` for the made-up name:
+    ```bash
+    TOKEN=$(docker compose -f docker/compose.scale.yml exec -T issuer node packages/server/build/auth/issuer-cli.js token --sub alice --scope "mcp:tools weather:use"); echo ${#TOKEN}
+    ```
+    ```bash
+    H=(-H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -H 'Mcp-Protocol-Version: 2025-11-25')
+    ```
+    ```bash
+    SID=$(curl -si -X POST 'http://localhost:4790/mcp' "${H[@]}" -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}' | grep -i '^mcp-session-id:' | awk '{print $2}' | tr -d '\r'); echo "SID=[$SID]"
+    ```
+    ```bash
+    curl -s -o /dev/null -X POST 'http://localhost:4790/mcp' "${H[@]}" -H "Mcp-Session-Id: $SID" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+    ```
+    ```bash
+    for body in '{"name":"add","arguments":{"a":2,"b":3}}' '{"name":"add","arguments":{"a":1,"b":1}}' '{"name":"add","arguments":{"a":4,"b":4}}' '{"name":"add","arguments":{"a":5,"b":5}}' '{"name":"divide","arguments":{"a":1,"b":0}}' '{"name":"made_up_tool_1","arguments":{}}'; do curl -s -o /dev/null -w '%{http_code}\n' -X POST 'http://localhost:4790/mcp' "${H[@]}" -H "Mcp-Session-Id: $SID" -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":$body}"; done
+    ```
+55. **Read the counts inside each server.** The admin port is not published, so ask from inside. nginx may send everything to one server, so look at both. Added together, expect `add` ok 4, `divide` error 1, a `forbidden` refusal of 1, and `POST` `2xx` 7 (`initialize`, `initialized` and five tool calls). `mcp_sessions_active 1` is on the server that holds the session:
+    ```bash
+    for s in server-a server-b; do echo "== $s"; docker compose -f docker/compose.scale.yml exec -T $s wget -qO- 'http://127.0.0.1:4771/metrics' | grep -E '^mcp_(tool_calls_total|http_requests_total|sessions_active|refusals_total)' | grep -v ' 0$'; done
+    ```
+56. **`/metrics` is private.** From the Mac, port 4771 is not published, so expect `000`. Through the proxy, `/metrics` is not an MCP path, so expect `404`:
+    ```bash
+    curl -s -m 2 -o /dev/null -w '%{http_code}\n' 'http://127.0.0.1:4771/metrics'
+    ```
+    ```bash
+    curl -s -o /dev/null -w '%{http_code}\n' 'http://localhost:4790/metrics'
+    ```
+57. **A failover is counted.** Run the kill test. Expect six `PASS` lines and `KILL TEST PASSED`. Then read the counts again. The instance that survived shows `mcp_session_rebuilds_total 1` and a `get_home_weather` call. The instance the test stopped and restarted shows nothing, because its counters started again at 0:
+    ```bash
+    node docker/kill-test.mjs
+    ```
+    ```bash
+    for s in server-a server-b; do echo "== $s"; docker compose -f docker/compose.scale.yml exec -T $s wget -qO- 'http://127.0.0.1:4771/metrics' | grep -E '^mcp_(session_rebuilds_total|tool_calls_total|sessions_active)' | grep -v ' 0$'; done
+    ```
+58. **Clean up.** `-v` also removes the issuer key:
     ```bash
     docker compose -f docker/compose.scale.yml down -v
     ```

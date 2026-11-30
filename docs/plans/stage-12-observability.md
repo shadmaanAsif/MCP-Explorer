@@ -1,6 +1,6 @@
 # Plan: Stage 12, observability
 
-**Phase 2, stage 4 of 5.** Branch: `22-stage-12-observability`. Status: 12.1 built; 12.2 to 12.5 planned, nothing built.
+**Phase 2, stage 4 of 5.** Branch: `22-stage-12-observability`. Status: 12.1 to 12.3 built; 12.4 and 12.5 planned. 12.1 and 12.2 are tested by you and committed; 12.3 is built and committed, and waits for your test run.
 
 ## Goal
 
@@ -101,7 +101,7 @@ Taking the middleware's `runWithContext` out made all 8 real-server tests fail, 
 | D5 | Request context | `AsyncLocalStorage` (built in, no package). The request log middleware opens it; session open and rebuild fill in `session`; the token check fills in `sub` | built in 12.1, verified (see "The hard part") |
 | D6 | Where health and metrics live | A **separate admin listener** on `ADMIN_PORT`, bound to `ADMIN_HOST` (default `127.0.0.1`), off when `ADMIN_PORT` is unset. Not on the MCP port: then the Origin, auth and rate-limit guards and the proxy's `location /` never see `/metrics`, so it cannot be exposed by accident. The cost is one more port. The alternative is the MCP port with the proxy not routing them | accepted, built in 12.2 |
 | D7 | Readiness checks | Not shutting down, and the session store answers (Redis `PING` within 1 s, cached 2 s; the memory store is always ok). The issuer is **not** checked: keys are cached, and an issuer outage must not take every instance out of rotation at once | built in 12.2 (the answer names the check, never the error text, which can hold the Redis URL; only a change of state is logged) |
-| D8 | Metrics library | `prom-client` (npm lists 15.1.3, modified 2026-08-25): a pull endpoint needs no collector. The alternative is the OpenTelemetry metrics SDK. Labels are fixed small sets only: `method`, `tool` (known names, else `other`), `status_class`, `outcome`. Never a session id or `sub` | proposed, unchecked against its docs |
+| D8 | Metrics library | `@prometheus-io/client` 0.16.1, the official successor of `prom-client` (npm marks `prom-client` 15.1.3 deprecated: "replaced by @prometheus-io/client"): a pull endpoint needs no collector. The alternative is the OpenTelemetry metrics SDK. Labels are fixed small sets only: `method`, `tool` (known names, else `other`), `status_class`, `outcome`, plus `reason` and `kind` for two small counters. Never a session id or `sub` | built in 12.3; the library changed from the proposed `prom-client`, see the 12.3 notes |
 | D9 | Tracing | **Manual spans** with `@opentelemetry/api` 1.10.0, `@opentelemetry/sdk-trace-node` 2.12.0 and `@opentelemetry/exporter-trace-otlp-http` 0.301.2, exported over OTLP/HTTP. No auto-instrumentation: it patches modules and our package is ESM (`"type": "module"`), where that needs extra loader setup (from memory, **unverified**). Off unless `OTEL_EXPORTER_OTLP_ENDPOINT` is set, and then the API is a no-op | proposed |
 | D10 | Span names and attributes | Follow the OpenTelemetry MCP conventions: span `tools/call get_weather` (kind `SERVER`), attributes `mcp.method.name`, `gen_ai.tool.name`, `mcp.session.id`, `error.type`. The parent comes from `params._meta.traceparent` when present (SEP-414), else from the HTTP `traceparent` header. Never record `gen_ai.tool.call.arguments` or `.result` (opt-in and sensitive in the spec). These conventions are **Development** status, so names can change; we pin what we used in a comment | proposed |
 | D11 | Shutdown | On `SIGTERM`/`SIGINT`: readiness goes `503`, stop accepting connections, wait for in-flight requests up to `SHUTDOWN_GRACE_MS` (default 8000, below Docker's default stop timeout of 10 s, which I have not re-checked), then close live streams and transports, flush traces, quit Redis, exit `0`. A second signal or the grace limit exits `1`. Session records stay in Redis (as in 11.2) | proposed |
@@ -129,9 +129,18 @@ Add `src/admin.ts`: a second `serve()` on `ADMIN_PORT`/`ADMIN_HOST` (D6) with `G
 - *Done when:* each condition above was met: by tests for the 503 and 200 answers, the 404 on the MCP port and no listener without `ADMIN_PORT`; with real Redis for the away-and-back case; and in Docker for the healthchecks and "compose waits for both servers to be healthy" (`up --wait` returned in about 7 seconds with all five healthy).
 
 **12.3 Metrics.**
-Add `src/metrics.ts` with a `prom-client` registry (D8) and `GET /metrics` on the admin listener. Instruments: requests by `method` and `status_class` with a duration histogram; tool calls by `tool` and `outcome`; sessions active (gauge, from `sessions.size`); session rebuilds; store unavailable errors; `429` rate-limited; `401` and `403` auth refusals; stored and replayed stream events. Plus the library's default process metrics (memory, CPU, event-loop lag). Hook points: the request middleware, the audit wrapper (it already sees every tool call), and the places that already log "rebuilt" and "unavailable".
-*Files:* `src/metrics.ts` (new), `src/http.ts`, `src/audit.ts`, `src/admin.ts`, `package.json` (`prom-client`), `test/metrics.test.ts` (new).
+Add `src/metrics.ts` with a `@prometheus-io/client` registry (D8) and `GET /metrics` on the admin listener. Instruments: requests by `method` and `status_class` with a duration histogram; tool calls by `tool` and `outcome`; sessions active (gauge, from `sessions.size`); session rebuilds; store unavailable errors; `429` rate-limited; `401` and `403` auth refusals; stored and replayed stream events. Plus the library's default process metrics (memory, CPU, event-loop lag). Hook points: the request middleware, the audit wrapper (it already sees every tool call), and the places that already log "rebuilt" and "unavailable".
+*Files:* `src/metrics.ts` (new), `src/http.ts`, `src/audit.ts`, `src/admin.ts`, `package.json` (`@prometheus-io/client`), `test/metrics.test.ts` (new).
 *Done when:* after a known mix of calls `/metrics` shows matching counts; 50 calls with 50 different made-up tool names add one series (`other`), not 50; no label holds a session id or `sub`; `/metrics` is not reachable on the MCP port.
+
+*Built in 12.3, and how it differs from the text above:*
+- **The library is `@prometheus-io/client`, not `prom-client` (D8).** `pnpm add prom-client@15.1.3` printed `deprecated`, and `npm view` says "prom-client has been replaced by @prometheus-io/client". The successor is published from the Prometheus org (`prometheus/client_js`), and its README says "This package was previously published as `prom-client`". I unpacked both tarballs and compared them: the same files, the same classes (`Registry`, `Counter`, `Gauge`, `Histogram`, `collectDefaultMetrics`) and the same `await registry.metrics()`, with only additive differences in the type definitions. The cost: it is 0.16.1 (pre-1.0), first published 2026-08-21, and needs Node 22, 24 or 26 and up. CI pins 24.22.2, so that is fine here.
+- **`src/audit.ts` is not changed.** Tool calls are counted by the sink `http.ts` passes to the audit wrapper, which already sees every call that reaches a handler.
+- **One more refusal reason.** `mcp_refusals_total` has `unauthorized` (401), `forbidden` (403), `too_large` (413) and `rate_limited` (429). It is derived from the status code in the request middleware, so a `403` covers a foreign Origin, an insufficient scope and a session that belongs to another caller.
+- **The `tool` label is an allow-list in code** (`KNOWN_TOOLS`), not read from the server. A test lists the tools over `tools/list` and fails if the list and the allow-list differ, so a new tool cannot silently become `other`.
+- **Fixed sets start at 0** (refusals, stream events, and every tool and outcome), so a graph shows "none yet" and `rate()` works from the first event. This also means 50 made-up tool names add no series at all, which is stronger than the plan's "one series".
+- **With auth on, a made-up tool name never reaches the counter.** The scope guard needs a scope called `tool:<name>` for an unknown name, which nobody has, so it is refused with `403` before any handler runs.
+- **The admin log line** now reads `admin endpoints on http://127.0.0.1:4771 (/healthz, /readyz, /metrics)`.
 
 **12.4 OpenTelemetry traces.**
 Add `src/tracing.ts`: start the SDK when `OTEL_EXPORTER_OTLP_ENDPOINT` is set (validated in `config.ts`), otherwise leave the no-op API. A middleware span per HTTP request (parent from the `traceparent` header), and a span per `tools/call` made where the audit wrapper already wraps the handler (D10; parent from `params._meta.traceparent` when present). Put `trace_id` and `span_id` on every log line inside a span. First, a check that a custom `_meta` key (`traceparent`) reaches `extra._meta`; the schema should keep it (see "Starting point"), but it has not been run.
@@ -143,7 +152,7 @@ Rewrite `shutdown()` (D11): count in-flight requests in the middleware; on the s
 *Files:* `src/http.ts`, `src/tracing.ts`, `src/admin.ts`, `src/config.ts`, `test/shutdown.test.ts` (new), `.env.example`. A running call to drain needs a controllable slow tool or delay; whether to add a test-only hook is open.
 *Done when:* `SIGTERM` during a running call lets it return `200`, then the process exits `0` inside the grace; `/readyz` is `503` as soon as the signal arrives; a held-open stream is closed at the grace limit; a second signal exits `1`; the 11.4 kill test (which uses `docker compose stop`) still passes.
 
-Then the branch doc (ending with **Try it end to end** and a **Test it yourself** subsection under every step, per `constitution/planning.md`), a **New packages** table (`prom-client` and the OpenTelemetry packages), the README row and the roadmap page.
+Then the branch doc (ending with **Try it end to end** and a **Test it yourself** subsection under every step, per `constitution/planning.md`), a **New packages** table (`@prometheus-io/client` and the OpenTelemetry packages), the README row and the roadmap page.
 
 ## 3. How do we implement it?
 
@@ -243,7 +252,7 @@ With the Stage 11 proxy, a stopped instance is skipped after its first failed co
 |---|---|---|
 | `src/log.ts` | new in 12.1 | Levels, text and JSON output, request context in `AsyncLocalStorage` |
 | `src/admin.ts` | new in 12.2 | Second listener: `/healthz`, `/readyz`, `/metrics` |
-| `src/metrics.ts` | new in 12.3 | `prom-client` registry and the instruments |
+| `src/metrics.ts` | new in 12.3 | `@prometheus-io/client` registry and the instruments |
 | `src/tracing.ts` | new in 12.4 | Start the SDK when configured, helpers to start spans and read `traceparent` |
 | `src/http.ts` | all steps | Request context, in-flight count, hooks for metrics and spans, the new `shutdown()` |
 | `src/audit.ts` | 12.1, 12.3, 12.4 | Already wraps every `tools/call`: carries `req` and `trace_id`, records the metric and the tool span |
@@ -255,14 +264,14 @@ With the Stage 11 proxy, a stopped instance is skipped after its first failed co
 | Dependency | Needed for | Status |
 |---|---|---|
 | `AsyncLocalStorage` (`node:async_hooks`) | request context (D5) | built into Node, no package; behaviour with the SDK not verified |
-| `prom-client` | metrics (D8) | npm shows 15.1.3 (engines `^16 \|\| ^18 \|\| >=20`); not installed, not tried |
+| `@prometheus-io/client` | metrics (D8) | 0.16.1, installed and used in 12.3 (engines `^22 \|\| ^24 \|\| >=26`). It replaces `prom-client`, which npm marks deprecated |
 | `@opentelemetry/api` | spans (D9) | npm shows 1.10.0; not installed |
 | `@opentelemetry/sdk-trace-node` | span processing (D9) | npm shows 2.12.0 (a 2.x version); not installed |
 | `@opentelemetry/exporter-trace-otlp-http` | sending spans (D9) | npm shows 0.301.2 (a 0.x version) and `engines.node` `>=22.15.0`; not installed |
 | A trace backend for compose | seeing traces (12.4) | not chosen. A collector with a console exporter or a Jaeger image would do; image names and ports are not verified |
 | Node version | the exporter's `engines` | CI pins 24.22.2 and the default here is 22.23.4, both above 22.15.0. The repo sets no `engines` field |
 
-Versions above came from `npm view` and the OpenTelemetry MCP semantic-conventions page on 2026-11-22. Nothing is installed or run yet. Each package is explained in the branch doc's **New packages** table in the step that adds it.
+Versions above came from `npm view` and the OpenTelemetry MCP semantic-conventions page on 2026-11-22. Only `@prometheus-io/client` is installed so far (12.3); the OpenTelemetry packages are not installed or run yet. Each package is explained in the branch doc's **New packages** table in the step that adds it.
 
 ## 4. How do we integrate it without breaking what exists?
 
