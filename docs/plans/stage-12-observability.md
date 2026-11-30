@@ -1,6 +1,6 @@
 # Plan: Stage 12, observability
 
-**Phase 2, stage 4 of 5.** Branch: `22-stage-12-observability`. Status: 12.1 to 12.4 built; 12.5 planned. 12.1 and 12.2 are tested by you and committed; 12.3 and 12.4 are built and committed, and wait for your test runs.
+**Phase 2, stage 4 of 5.** Branch: `22-stage-12-observability`. Status: all five steps built. 12.1 and 12.2 are tested by you and committed; 12.3, 12.4 and 12.5 are built and committed, and wait for your test runs.
 
 ## Goal
 
@@ -104,7 +104,7 @@ Taking the middleware's `runWithContext` out made all 8 real-server tests fail, 
 | D8 | Metrics library | `@prometheus-io/client` 0.16.1, the official successor of `prom-client` (npm marks `prom-client` 15.1.3 deprecated: "replaced by @prometheus-io/client"): a pull endpoint needs no collector. The alternative is the OpenTelemetry metrics SDK. Labels are fixed small sets only: `method`, `tool` (known names, else `other`), `status_class`, `outcome`, plus `reason` and `kind` for two small counters. Never a session id or `sub` | built in 12.3; the library changed from the proposed `prom-client`, see the 12.3 notes |
 | D9 | Tracing | **Manual spans** with `@opentelemetry/api` 1.10.0, `@opentelemetry/sdk-trace` 3.1.1 and `@opentelemetry/exporter-trace-otlp-http` 0.301.2, exported over OTLP/HTTP, plus `context-async-hooks`, `core` and `resources` 3.1.1 (the plan named `sdk-trace-node` 2.12.0, which npm marks deprecated: "Use @opentelemetry/sdk-trace package"). No auto-instrumentation: it patches modules and our package is ESM (`"type": "module"`), where that needs extra loader setup (from memory, **unverified**). Off unless `OTEL_EXPORTER_OTLP_ENDPOINT` is set, and then the API is a no-op | built in 12.4 (six packages, not three; the note about auto-instrumentation is still from memory, not tried) |
 | D10 | Span names and attributes | Follow the OpenTelemetry MCP conventions: span `tools/call get_weather` (kind `SERVER`), attributes `mcp.method.name`, `gen_ai.tool.name`, `mcp.session.id`, `error.type`. The parent comes from `params._meta.traceparent` when present (SEP-414), and the HTTP request span is then a **link**; without one, the request span is the parent. Never record `gen_ai.tool.call.arguments` or `.result` (opt-in and sensitive in the spec). These conventions are **Development** status, so names can change; we pin what we used in a comment | built in 12.4; read from `open-telemetry/semantic-conventions-genai` on 2026-11-29, because opentelemetry.io now says the page moved; see the 12.4 notes |
-| D11 | Shutdown | On `SIGTERM`/`SIGINT`: readiness goes `503`, stop accepting connections, wait for in-flight requests up to `SHUTDOWN_GRACE_MS` (default 8000, below Docker's default stop timeout of 10 s, which I have not re-checked), then close live streams and transports, flush traces, quit Redis, exit `0`. A second signal or the grace limit exits `1`. Session records stay in Redis (as in 11.2) | proposed |
+| D11 | Shutdown | On `SIGTERM`/`SIGINT`: readiness goes `503`, stop accepting connections, wait for in-flight requests up to `SHUTDOWN_GRACE_MS` (default 8000), then close live streams and transports, send the spans still waiting, quit Redis and exit. Exit `0` if nothing was cut, `1` if a call was cut at the limit or a second signal came. Session records stay in Redis (as in 11.2). A new request that reaches a connection that was already open after the signal is refused with `503` and `Connection: close` | built in 12.5. Docker's default stop timeout is 10 s (measured: a container that ignores `SIGTERM` took 10.3 s to stop), and the worst-case stop is longer than 8 s, so Compose sets `stop_grace_period: 15s`. See the 12.5 notes for the refusal, the exit codes and the rest |
 | D12 | stdio and stateless modes | The logger applies to stdio too (stderr only, so the protocol channel stays clean). Health, metrics, drain and traces are for the HTTP server. Stateless mode gets all of them, minus session fields | proposed; 12.2 part: the admin listener also runs in stateless mode (checked by hand, no automated test) and the stdio server has none, as it has no port |
 
 ## Steps
@@ -163,6 +163,17 @@ Add `src/tracing.ts`: start the SDK when `OTEL_EXPORTER_OTLP_ENDPOINT` is set (v
 Rewrite `shutdown()` (D11): count in-flight requests in the middleware; on the signal set `shuttingDown`, stop accepting, wait for the count to reach zero or `SHUTDOWN_GRACE_MS`, then close streams and transports, flush the tracer, quit Redis and exit. A second signal exits `1`. Keep the records in Redis. `serve()` returns a union that includes HTTP/2 types, so the connection-closing methods need a type narrow; their behaviour is **unverified** until this step.
 *Files:* `src/http.ts`, `src/tracing.ts`, `src/admin.ts`, `src/config.ts`, `test/shutdown.test.ts` (new), `.env.example`. A running call to drain needs a controllable slow tool or delay; whether to add a test-only hook is open.
 *Done when:* `SIGTERM` during a running call lets it return `200`, then the process exits `0` inside the grace; `/readyz` is `503` as soon as the signal arrives; a held-open stream is closed at the grace limit; a second signal exits `1`; the 11.4 kill test (which uses `docker compose stop`) still passes.
+
+*Built in 12.5, and how it differs from the text above:*
+- **No test-only hook in the server.** The open question is answered: the slow call comes from the test's own stand-in for the weather API (`delayMs` in `test/helpers/stub-weather.ts`), and `compose.scale.yml` passes `OPEN_METEO_URL` through, so a Docker test can point the servers at a slow stand-in on the host.
+- **The type narrow was needed, and it works.** `serve()` returns `Server | Http2Server | Http2SecureServer` (read in `@hono/node-server`'s `index.d.mts`). `closeIdleConnections` and `closeAllConnections` are on `http.Server` (read in `@types/node`'s `http.d.ts`), not on the HTTP/2 classes, so `src/drain.ts` looks for them and skips them when they are missing. A test with `http2.createServer()` shows it does not throw.
+- **What `server.close()` does on Node 24.22.2** (a throwaway script, then the real server): a new connection is refused, a call already running finishes in full, and its keep-alive socket then stays open until the client closes it or the 5 s keep-alive timer does. So the drain closes idle sockets itself, every 50 ms, instead of waiting for that timer.
+- **"In flight" means "the response is not over".** The middleware counts a request until the last byte of its body, because an answer that streams (progress, then the result) is over only then. The standing `GET /mcp` stream is not counted: it ends only when someone ends it, so counting it would make every shutdown wait the whole grace period. It is closed after the drain, with the transports.
+- **Refusal after the signal (an addition to D11).** A request that arrives after the signal, on a connection that was already open, gets `503`, `Retry-After: 1` and `Connection: close`. A refused call can be retried on another instance with nothing lost, while a call cut half-way may have done part of its work. With nginx in front this path is rare: nginx opens a new connection for each request, and the closed listener refuses it, so nginx tries the other instance.
+- **Exit codes.** `0` when nothing was cut, `1` when a call was cut at the limit or a second signal came. `SHUTDOWN_GRACE_MS=0` means "do not wait", so a call that is running is cut and the exit code is `1`; Stage 11's fast exit was `0` in that case. The rollback sentence below says so.
+- **Files.** `src/drain.ts` is new (a request counter and the socket closing, testable without a server). `src/tracing.ts` and `src/admin.ts` did not change: the flush call stays where 12.4 put it and now runs after the drain, and `admin.ts` already read `isShuttingDown` from 12.2. New: `docker/drain-test.mjs`. Changed: `docker/compose.scale.yml` (`stop_grace_period: 15s` and `OPEN_METEO_URL`), `src/http.ts`, `src/config.ts`, `.env.example`, and the test helpers.
+- **The stop timeout.** The slowest stop is the 8 s grace, plus up to 2 s to close the transports, 1.5 s for the sockets and 3 s for the trace flush: 14.5 s. Docker waits 10 s by default and then sends `SIGKILL`, so the scale stack sets `stop_grace_period: 15s`.
+- *Done when:* each condition above was met. `SIGTERM` during a running call lets it finish and the process exits `0` (tests, and Docker: a 4 s call, `docker stop` took 3.9 s); `/readyz` is `503` as soon as the signal arrives (tests, and inside the container in Docker); a call that outlasts the limit is cut and the exit code is `1`; a standing `GET` stream does not hold the drain and is closed after it (a test); a second signal exits `1` at once (a test, and by hand); the 11.4 kill test still passes. One condition changed: the held-open stream is closed after the drain, not "at the grace limit", because it is not counted as a call.
 
 Then the branch doc (ending with **Try it end to end** and a **Test it yourself** subsection under every step, per `constitution/planning.md`), a **New packages** table (`@prometheus-io/client` and the OpenTelemetry packages), the README row and the roadmap page.
 
@@ -269,7 +280,7 @@ With the Stage 11 proxy, a stopped instance is skipped after its first failed co
 | `src/http.ts` | all steps | Request context, in-flight count, hooks for metrics and spans, the new `shutdown()` |
 | `src/audit.ts` | 12.1, 12.3, 12.4 | Already wraps every `tools/call`: carries `req` and `trace_id`, records the metric and the tool span |
 | `src/config.ts` | all steps | `LOG_FORMAT`, `LOG_LEVEL`, `INSTANCE_ID`, `ADMIN_PORT`, `ADMIN_HOST`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `SHUTDOWN_GRACE_MS`, validated at startup like the rest |
-| `docker/compose.scale.yml` | 12.2 | Server healthchecks and `INSTANCE_ID` |
+| `docker/compose.scale.yml` | 12.2, 12.5 | Server healthchecks and `INSTANCE_ID`; `stop_grace_period` and `OPEN_METEO_URL` |
 | `docker/compose.tracing.yml` | new in 12.4 | An overlay: Jaeger, and the OTLP settings for both servers |
 
 ### Dependencies
@@ -302,7 +313,7 @@ Versions above came from `npm view` on 2026-11-22 and again on 2026-11-29 for th
 
 **Order of work keeps the server shippable at every step.** 12.1 changes no output at the default settings except the moved argument lines (D2). 12.2 and 12.3 add a listener that is off unless `ADMIN_PORT` is set. 12.4 is off unless the OTLP endpoint is set. 12.5 is the only step that changes default runtime behaviour (how `SIGTERM` ends), and it is bounded by the grace limit.
 
-**Rollback.** Leave `LOG_FORMAT`, `ADMIN_PORT` and `OTEL_EXPORTER_OTLP_ENDPOINT` unset and the server logs and serves as in Stage 11. Set `SHUTDOWN_GRACE_MS=0` to get the old fast exit back.
+**Rollback.** Leave `LOG_FORMAT`, `ADMIN_PORT` and `OTEL_EXPORTER_OTLP_ENDPOINT` unset and the server logs and serves as in Stage 11. Set `SHUTDOWN_GRACE_MS=0` to stop waiting for running calls, as in Stage 11 (a call that is running is then cut, and the exit code is `1` where Stage 11's was `0`).
 
 ### Testing strategy
 
@@ -329,7 +340,7 @@ CI runs `pnpm test` as before; Docker steps stay by hand (no Docker in CI today)
 5. Stop Redis: `/readyz` becomes `503`, `/healthz` stays `200`. Start it: `/readyz` is `200` again.
 6. Start a slow call, then `docker compose stop server-a`: the call finishes, the log shows the drain, the container exits `0`.
 
-This is the shape of the Stage 12 end-to-end steps. Nothing here has been run yet.
+This is the shape of the Stage 12 end-to-end steps. Steps 1 to 5 are covered by the test steps of 12.1 to 12.4, and step 6 by `docker/drain-test.mjs` (12.5), which supplies the slow call from a stand-in for the weather API.
 
 ## Behaviour table (the proof)
 
@@ -345,7 +356,9 @@ This is the shape of the Stage 12 end-to-end steps. Nothing here has been run ye
 | A `tools/call` with `traceparent` in `_meta` | Its span has that trace id; the log line has the same `trace_id` |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` unset | No SDK is created; spans are no-ops |
 | `SIGTERM` while a call is running | The call returns `200`, then the process exits `0` within the grace |
-| `SIGTERM` while a stream is held open | The stream is closed at the grace limit, then exit |
+| `SIGTERM` while a standing `GET /mcp` stream is open | It does not hold the drain: it is closed once the running calls are done, then exit |
+| `SIGTERM` while a call outlasts `SHUTDOWN_GRACE_MS` | The call is cut at the limit and the exit code is `1` |
+| A request on an already-open connection after the signal | `503` with `Retry-After: 1` and `Connection: close` |
 | A second signal during the drain | Exit `1` immediately |
 | `LOG_LEVEL=warn` | `info` lines and `debug` lines are not printed |
 
@@ -359,11 +372,11 @@ This is the shape of the Stage 12 end-to-end steps. Nothing here has been run ye
 - **The OpenTelemetry MCP conventions are in Development status.** Attribute and metric names may change; the plan pins what it used.
 - **The exporter packages are 0.x** (`0.301.2`), so their API can change between minor versions. Pin exact versions when installing.
 - **ESM and auto-instrumentation.** Avoided on purpose (D9), but it means no automatic spans for outgoing `fetch` calls to the weather API or Redis commands. They would need manual spans, which is optional work.
-- **`serve()` returns a union type.** The connection-closing calls need narrowing, and HTTP/2 servers lack some of them; verify in 12.5.
+- **`serve()` returns a union type.** The connection-closing calls need narrowing, and HTTP/2 servers lack some of them. Verified in 12.5: `drain.ts` looks for the methods, and a test with an HTTP/2 server shows it does not throw. The HTTP/2 case was not run for real, since this server only speaks HTTP/1.1.
 - **Drain versus the proxy.** Open-source nginx cannot read `/readyz`, so a draining instance is only skipped after it refuses a connection. Clients with a call mid-flight on the dying instance still lose it if the grace runs out. Resumable streams (11.3) only replay what was stored.
 - **Per-instance everything.** Logs, metrics and rate limits are per instance (as D5 of Stage 11 says for limits). Totals need a scraper that sums instances; we do not run one.
 - **Tool argument logs.** Moving them to `debug` (D2) changes what a default run prints; some will miss them.
-- **Not run yet:** nothing in this plan has been tried, including `AsyncLocalStorage` with the SDK, `prom-client`, the OpenTelemetry packages, and the shutdown calls. Treat library details as unverified until each step.
+- **Library details were unverified until each step built them.** The notes under each step say what was found: `AsyncLocalStorage` with the SDK (12.1), the metrics library (12.3), the OpenTelemetry packages (12.4) and the shutdown calls (12.5).
 
 ## Out of scope
 

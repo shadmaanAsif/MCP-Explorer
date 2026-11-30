@@ -1,6 +1,6 @@
 # #22 — Stage 12: observability (`22-stage-12-observability`)
 
-**Status:** in progress. Steps 12.1 and 12.2 are built, tested by you, committed and pushed. Steps 12.3 and 12.4 are built and committed, and wait for your test runs (see their "Test it yourself" sections). Step 12.5 is planned, nothing built. Plan: [docs/plans/stage-12-observability.md](../plans/stage-12-observability.md).
+**Status:** in progress. Steps 12.1 and 12.2 are built, tested by you, committed and pushed. Steps 12.3, 12.4 and 12.5 are built and committed, and wait for your test runs (see their "Test it yourself" sections). Plan: [docs/plans/stage-12-observability.md](../plans/stage-12-observability.md).
 
 Stage 12 makes the server something you can **watch** (logs, health, metrics, traces) and something you can **stop cleanly**. Today its only window is plain text on stderr, with nothing that says which session a line belongs to.
 
@@ -12,7 +12,7 @@ Stage 12 makes the server something you can **watch** (logs, health, metrics, tr
 | 12.2 | `/healthz` and `/readyz` on an admin port, compose healthchecks | Built; 342 passed and 22 skipped without Redis, 364 of 364 with Redis; tested by you |
 | 12.3 | `/metrics` with a fixed set of labels | Built; waiting for your test run |
 | 12.4 | OpenTelemetry traces | Built; 399 passed and 24 skipped without Redis, 423 of 423 with Redis; waiting for your test run |
-| 12.5 | Graceful shutdown | Planned |
+| 12.5 | Graceful shutdown | Built; 420 passed and 24 skipped without Redis, 444 of 444 with Redis; waiting for your test run |
 
 ## 12.1 Structured logs with a session id
 
@@ -771,7 +771,7 @@ This step brings six packages, 18 imported names and several new terms (trace, s
   | `OTEL_BSP_SCHEDULE_DELAY` | `5000` | Milliseconds that finished spans wait before they are sent in a batch |
 
 - **Log lines carry the ids.** A line written inside a span has `trace_id` and `span_id` next to `req` and `session`, and the audit line for a call has `trace_id`. So a log line and the span for the same moment can be found from each other.
-- **Spans are sent when the server stops.** `shutdown()` now waits up to 3 seconds to send what is still in the batch, so the last requests before a restart are not lost.
+- **Spans are sent when the server stops.** `shutdown()` now waits up to 3 seconds to send what is still in the batch, so the last requests before a restart are not lost. (12.5 moved this to after the drain.)
 - **`docker/compose.tracing.yml` (new):** an overlay for the scale stack. It adds a Jaeger container (the trace viewer) and turns tracing on for both servers. It is a separate file, so the plain stack and the kill test are unchanged.
 - **Not changed:** what a client sees on `/mcp`, the auth guards, the stores, and any log line when no endpoint is set.
 
@@ -818,7 +818,7 @@ flowchart LR
 - **The parent.** The plan said "from `_meta.traceparent` when present, else from the HTTP `traceparent` header". The conventions add that the current HTTP context is attached as a link when `_meta` is used, so the code does that.
 - **Extra attributes.** `gen_ai.operation.name` (`execute_tool`) and `jsonrpc.request.id` are added, because the conventions recommend them. Not added: `mcp.protocol.version`, `network.*` and the client address.
 - **Two more settings than the plan named.** `OTEL_SERVICE_NAME` and `OTEL_BSP_SCHEDULE_DELAY`, with the standard OpenTelemetry names.
-- **The flush on stop** was in 12.5 in the plan. It is here because a batch that is never sent loses the last spans, and 12.5 will fold it into the drain.
+- **The flush on stop** was in 12.5 in the plan. It is here because a batch that is never sent loses the last spans, and 12.5 folded it into the drain.
 
 ### Example, from a real run
 
@@ -1105,13 +1105,352 @@ Use three terminal tabs for steps 3 to 10 (tab R for the collector, tab 1 for th
     docker compose -f docker/compose.scale.yml -f docker/compose.tracing.yml down -v
     ```
 
+## 12.5 Graceful shutdown
+
+### What
+
+This step brings no new package. It does bring new names, from Node and from our own code (`ServerType`, `server.close()`, `closeIdleConnections()`, a "drain", an "in flight" count and others). Each one is explained, with what it is for and where it is used, under [New names and terms (12.5)](#new-names-and-terms-125).
+
+- **`src/drain.ts` (new)** has two small pieces. `createDrain()` counts the requests being answered and can wait until there are none. `closeConnections()` closes the sockets that are left once the server has stopped listening. Neither has a server or Redis in it, so both are tested alone.
+- **`shutdown()` in `http.ts` is rewritten.** Stopping the server used to end every running call. Now it waits for them:
+
+  | | 12.4 and earlier | 12.5 |
+  |---|---|---|
+  | `SIGTERM` or `SIGINT` | Closes every session's transport at once, which ends every running call's answer, then exits | Says "not ready", stops listening, **waits for the running calls** (up to `SHUTDOWN_GRACE_MS`), then closes the streams and sockets, sends the spans, closes Redis and exits |
+  | A call that is running | Cut | Finishes, and the client gets its result |
+  | A new request after the signal | Served, if its connection was open | Refused with `503`, `Retry-After: 1` and `Connection: close`. A new connection is refused outright |
+  | A second signal | Same as the first | Exits `1` at once |
+  | Exit code | Always `0` | `0` if nothing was cut, `1` if a call was cut at the limit or a second signal came |
+
+- **One new setting**, checked at startup in `config.ts` like the others:
+
+  | Setting | Default | Meaning |
+  |---|---|---|
+  | `SHUTDOWN_GRACE_MS` | `8000` | How long a stop signal waits for running calls before it cuts them. `0` means do not wait: a call that is running is cut at once |
+
+- **A request counter in the middleware.** Every request except the standing `GET /mcp` stream is counted from the moment it arrives until the last byte of its answer is sent (or the client goes away).
+- **`docker/compose.scale.yml`:** `stop_grace_period: 15s` for the two servers (Docker's default is 10 s), and `OPEN_METEO_URL`, which defaults to the real Open-Meteo and can be pointed at a slow stand-in.
+- **`docker/drain-test.mjs` (new):** the Docker test for this step, in the style of the kill test. It starts a slow stand-in for the weather API on your machine, starts a 4-second call through the proxy, stops the instance that is running it, and checks what happened.
+- **Not changed:** what a client sees while the server runs normally, `/healthz`, the session records (they stay in Redis), tracing and metrics, and the stdio server, which has no drain.
+
+### Why
+
+- **Every deploy stops instances.** An orchestrator replaces an instance by sending it `SIGTERM`. Without a drain, a client in the middle of a call (a `get_weather_batch` with progress, say) loses it every time. With one, the call returns, and only then does the instance go.
+- **Readiness first.** `/readyz` goes `503` as soon as the signal arrives (12.2 built the flag; this step makes it matter), so anything that probes it stops sending traffic while the instance finishes. `/healthz` stays `200`, because failing liveness would get a healthy, draining process killed.
+- **Refusing new work is safer than serving it.** After the signal, a request on an already-open connection is refused with `503`. A refused call has done nothing, so the client can retry it on another instance. A call that is accepted now and cut at the limit may have done part of its work. A refusal also keeps the count only going down, so the drain can finish.
+- **The standing stream is not a call.** `GET /mcp` stays open until someone ends it. If it counted, every shutdown would wait the whole grace period. It is closed after the running calls are done, and a client reconnects with `Last-Event-ID` (11.3).
+- **A limit, because a drain can hang.** A call that never ends must not keep the process alive for ever. At `SHUTDOWN_GRACE_MS` the call is cut and the exit code says so (`1`), so an orchestrator or a person can tell a clean stop from a cut one.
+- **A second signal means "now".** Ctrl+C twice in a terminal gives up waiting, as people expect.
+
+### How
+
+```mermaid
+sequenceDiagram
+  participant O as docker stop
+  participant S as Server instance
+  participant C as Client with a call running
+  participant N as New client
+  O->>S: SIGTERM
+  S->>S: shuttingDown = true, so /readyz is 503
+  S->>S: httpServer.close(): stop listening
+  N->>S: a new connection, refused
+  Note over S,C: wait until no request is in flight, up to SHUTDOWN_GRACE_MS
+  S-->>C: the running call finishes: progress, then the result
+  S->>S: close the standing streams (the transports)
+  S->>S: close the sockets that are idle now
+  S->>S: send the spans still waiting, close Redis
+  S-->>O: exit 0 (1 if a call was cut)
+```
+
+1. **The signal.** `SIGINT` (Ctrl+C) and `SIGTERM` both call `shutdown(signal)`. The first call sets `shuttingDown = true`. That is the flag `/readyz` reads, so readiness goes `503` at once. A second call finds the flag already set, logs `shutdown: SIGTERM again, exiting now` and exits `1` without cleaning up: the spans still waiting are not sent and Redis is not closed, though the session records stay in Redis.
+2. **Stop listening.** `httpServer.close()` refuses new connections and, on Node 24, closes the connections that are idle. A call already running is not touched. The sweeper for idle sessions stops.
+3. **Count what is running.** A middleware, registered right after the request log, calls `drain.enter()` when a request arrives and keeps the function it returns. `c.res = afterBody(c.res, leave)` calls that function when the last byte of the answer has been sent or the client has gone away. `afterBody` is the helper in `http.ts` (there since Stage 7, when Hono arrived) that already waits for an answer to finish; 11.2 uses it to save a session's state after a call. The count is of **answers**, and an answer that streams (progress, then the result) is over only at its last byte. `GET /mcp` is left out.
+4. **Refuse new work.** The same middleware, once `shuttingDown` is set, answers `503` with `Retry-After: 1` and `Connection: close`, and does not count the request. It sits inside the request log, so the refusal is logged and counted in the metrics like any other `503`.
+5. **Wait.** `drain.waitIdle(GRACE_MS)` resolves `true` the moment the count is `0` (at once if it already is), or `false` after the grace period. The log says `shutdown: SIGTERM, waiting up to 8000ms for 1 request(s) in flight` and then either `shutdown: all requests finished after 2982ms` or `shutdown: 8000ms is up, cutting 1 request(s) still running`.
+6. **Close the standing streams.** Every live session's transport is closed, with a limit of 2 seconds. This ends the standing `GET` streams, and it ends the answer of any call still running (only possible after the limit). It also logs `session … closed` for each. The session records are not deleted, because `shuttingDown` is set: that is what lets another instance take the sessions over.
+7. **Close the sockets.** `closeConnections()` closes the idle connections every 50 milliseconds until Node says every connection has ended, for at most 1.5 seconds. It does this because a connection whose answer has finished stays open for the client's next request (keep-alive), for up to 5 seconds, and waiting for that would hold the shutdown. Whatever is still open after the 1.5 seconds is cut, and `shutdown: some connections were still open, closed them` is logged.
+8. **Send the spans and close Redis.** `tracing.shutdown()` (12.4) runs now, so the spans of the calls that were just drained are in the batch it sends. It waits at most 3 seconds. Then Redis is closed.
+9. **Exit.** `process.exit(0)` if no call was cut, `process.exit(1)` if one was. The last line is `shutdown: done after 2984ms`, with `, 1 request(s) cut` when it applies.
+10. **Docker.** Docker sends `SIGTERM` to the container's main process, which is `node` here, and sends `SIGKILL` after `stop_grace_period`. The slowest possible stop is 8 s (grace) + 2 s (transports) + 1.5 s (sockets) + 3 s (spans) = 14.5 s, which is more than Docker's default of 10 s, so the scale stack sets `stop_grace_period: 15s`. The default is the one Docker documents and I measured it: a container whose process ignores `SIGTERM` took 10.3 seconds to stop.
+
+**How this differs from the plan** (D11 is updated):
+- **The refusal is new.** The plan said "stop accepting connections". That closes the listener, but a client with a connection that is already open can still send a request on it. Those are refused too.
+- **The held-open stream is closed after the drain, not "at the grace limit".** The plan counted it as something to wait for. It is not counted, so it never makes a shutdown wait.
+- **Exit codes.** `SHUTDOWN_GRACE_MS=0` now means "do not wait", so a call that is running is cut and the exit code is `1`. Stage 11's fast exit was `0` in that case.
+- **No test-only hook in the server.** The plan left open how to get a slow call. The tests use their own stand-in for the weather API, held back by `delayMs`, and Compose passes `OPEN_METEO_URL` through, so the Docker test does the same.
+- **`tracing.ts` and `admin.ts` did not change.** The flush call is where 12.4 put it, and now runs after the drain. `admin.ts` already read `isShuttingDown` from 12.2.
+
+### Example, from a real run
+
+A server on this machine with the admin port on and a stand-in for the weather API that holds every answer for 1 second, so a 4-place `get_weather_batch` takes about 4 seconds. I started the call, sent `SIGTERM` to the server one second later, and probed it while it drained:
+
+```
+--- /readyz before:                          {"status":"ready"} [200]
+    (a 4-place call is started; one second later: SIGTERM)
+--- /readyz while draining:                  {"status":"not ready","reason":"shutting down"} [503]
+--- /healthz while draining:                 {"status":"ok"} [200]
+--- a new connection to the MCP port:        http 000      (refused)
+--- the call's answer:   4 progress messages (P0 done ... P3 done), then
+                         {"result":{"content":[{"type":"text","text":"P0: 12.3°C, wind 4.5 km/h\nP1: ..."}],"isError":false}, ... "id":2}
+--- exit code:                               0
+```
+
+The server's own lines for that run (the session is shortened with `…`, and the `req=`, `session=` and `instance=` tails are left off):
+
+```
+[mcp-demo] session eafbf2d5… opened (1 active)
+[mcp-demo] POST /mcp 200 12ms
+[mcp-demo] POST /mcp 202 1ms
+[mcp-demo] POST /mcp 200 6ms
+[mcp-demo] shutdown: SIGTERM, waiting up to 8000ms for 1 request(s) in flight
+{"type":"audit", ... "tool":"get_weather_batch","decision":"allowed","outcome":"ok","ms":4031}
+[mcp-demo] shutdown: all requests finished after 2982ms
+[mcp-demo] session eafbf2d5… closed (0 active)
+[mcp-demo] shutdown: done after 2984ms
+```
+
+- **The drain lasted as long as the call had left.** The signal came about a second into a call of about 4 seconds, and the drain took 2982 ms.
+- **The audit line comes before "all requests finished".** The call ended first, and only then did the instance go on.
+- **The request line says 6 ms for a 4-second call.** That is the known limit from 12.3: the line is written when the answer starts. The audit line has the real time, `4031`.
+
+The same in Docker, with `node docker/drain-test.mjs` (two servers behind nginx, auth on, the stand-in on this machine):
+
+```
+slow weather stand-in on port 4797, 1000 ms per answer
+session f298ff72-3c04-4164-9eb8-0a6debbe9c8c opened through the proxy
+PASS  found the instance that is running the call  (server-b)
+stopping server-b while the call is running ...
+PASS  server-b began draining on SIGTERM
+PASS  server-b says "shutting down" on /readyz while it drains  (503 {"status":"not ready","reason":"shutting down"})
+PASS  a new request through the proxy is answered while server-b drains (by server-a)  (HTTP 200)
+PASS  the call finished with every progress message and its result  (4 of 4 progress messages, 4090 ms)
+PASS  docker stop returned within Docker's own 10 s default  (3919 ms)
+PASS  server-b exited with code 0  (exit code 0)
+PASS  server-b's log shows the drain
+starting server-b again ...
+
+DRAIN TEST PASSED
+```
+
+`docker stop` returned when the call did, 3.9 seconds in, and `server-b` logged `shutdown: SIGTERM, waiting up to 8000ms for 1 request(s) in flight`, `shutdown: all requests finished after 3699ms` and `shutdown: done after 3700ms`. The new request went to `server-a`: nginx opens a new connection for each request, `server-b` had stopped listening, so nginx moved on to the other instance.
+
+### Proof
+
+- **21 new tests, none needs Redis.** 10 are in [`test/drain.test.ts`](../../packages/server/test/drain.test.ts), 9 in [`test/shutdown.test.ts`](../../packages/server/test/shutdown.test.ts), 1 in `config.test.ts` and 1 in `tracing.test.ts`.
+  - **7 on `createDrain`:** counting as requests enter and leave; a request left twice counts once (an answer that ends and is then cancelled); idle at once when nothing is in flight; waits for the last request and then says `true`; says `false` when the time runs out; wakes every waiter and forgets one that timed out; usable again after it has gone idle.
+  - **3 on `closeConnections`, against plain `node:http`:** a connection that was busy when the listener stopped and is idle now is closed within 2 seconds, with its answer not cut (this is the case the spike found); what is still open at the limit is cut and reported; an HTTP/2 server, which has neither method, does not make it throw.
+  - **9 against the real compiled server**, with the weather stand-in held back:
+    - a call that is running finishes with every progress message and its result, and the process exits `0`;
+    - `/readyz` turns `503 shutting down` while the call is still running, `/healthz` stays `200`, and a new connection is refused (`ECONNREFUSED`);
+    - a request on a connection that was already open (the test checks that the socket was reused) gets `503`, `Connection: close` and `Retry-After: 1`, while the long call is not hurt;
+    - a call that outlasts a 300 ms grace is cut and the exit code is `1`;
+    - a standing `GET` stream does not hold the drain, and is ended;
+    - an idle server leaves at once, and does not sit out the 8 s grace;
+    - a second signal exits `1` before the call it was waiting for would have ended;
+    - `SHUTDOWN_GRACE_MS=0` cuts a running call at once and exits `1`;
+    - `SIGINT` drains as well as `SIGTERM`.
+  - **1 on the setting:** the default, `0` allowed, an empty value counting as not set, and four bad values reported by name.
+  - **1 in the tracing tests:** the span of a call that finishes during the drain is in the batch sent at the stop, with the batch delay at a minute so it could only arrive through the final flush.
+- **Mutation checks: 11 breaks.** I broke the code one way at a time, rebuilt, and ran the files that should notice. Each made the tests I expected fail, and the files were restored from a copy with matching checksums:
+
+  | Break | Tests that failed |
+  |---|---|
+  | No refusal after the signal | 1 |
+  | The refusal without `Connection: close` | 1 |
+  | A grace period that ran out counted as a clean drain | 2 |
+  | Count the standing `GET` stream too | 1 |
+  | Count a request only until its answer starts, not until it ends | 8 |
+  | No exit on a second signal | 1 |
+  | Exit `0` even when a call was cut | 2 |
+  | Close the transports before waiting | 6 |
+  | `closeConnections` stops closing idle sockets | 1 |
+  | A request can leave the count twice | 1 |
+  | `waitIdle` never times out | 3 |
+
+- **A spike first.** A throwaway script on Node 24.22.2, with plain `node:http`: after `server.close()` a new connection is refused and a call already running finishes in full, but its keep-alive socket then stays open until the client closes it or the 5 s keep-alive timer does. That is why `closeConnections` closes idle sockets itself.
+- **Full suite:** `pnpm test` gave 420 passed and 24 skipped without Redis, and 444 of 444 with `REDIS_URL` set (Redis 7). That is 21 more than after 12.4 (399 passed and 24 skipped; 423 of 423).
+- **By hand, with the commands of the test steps below.** A local server and the stand-in: the drain above; a 500 ms grace (`cutting 1 request(s) still running`, exit `1`, the answer had no result); a second `SIGINT` (`SIGINT again, exiting now`, exit `1`); an idle server (`no requests in flight`, `done after 0ms`, exit `0`); and `SHUTDOWN_GRACE_MS=soon` (`Invalid configuration:`, exit `1`).
+- **In Docker:**
+  - **The drain test passed 2 of 2 runs.** The call ran 4.1 seconds across the signal, `docker stop` took 3.9 seconds, and the container exited `0`.
+  - **It can fail.** With `SHUTDOWN_GRACE_MS=0` on both servers, 4 of its 8 checks failed: the call was cut (0 of 4 progress messages, 386 ms), the exit code was `1`, there was no drain in the log, and the `/readyz` question could not be asked because the process was already gone.
+  - **The kill test still passes** on the default stack, with the real Open-Meteo (`Dubai: 27.2°C`). Stopping an idle instance now takes no time at all.
+- **Docker's default stop timeout is 10 s.** A container whose process ignores `SIGTERM` took 10.3 seconds to stop. The plan had marked this as not re-checked.
+- **The flakiness check found two things, one of them mine to fix.** I ran the shutdown, drain and tracing files 8 times at once (52 tests each). The shutdown and drain tests passed in all 8. Two runs failed in one older 12.4 tracing test, for reasons that come from running 8 test suites at once on one machine: in one, another process took the port that the helper had found free (`EADDRINUSE`), and in the other the server took longer than the helper's 10 s to start. The second one showed a bug in the test helper: when the start timed out it gave up without stopping the process it had started, and one such server was left running. I stopped it (I checked its environment first: it was a test server with `VITEST=true`), and the helper now stops the process before it gives up. That is probably where the leftover `build/http.js` processes I mentioned in earlier steps came from. I did not fix the port race.
+- **Two mistakes of mine in the tests, found by them.** My first test of the open connection used the same JSON-RPC id (`7`) for two calls in one session. The transport keys its streams by request id, so the shorter call's result ended the longer call's stream too, and the test failed. That was my test's bug, not the server's. The other: I wrote the log-line patterns as if a line ended at the message, and the text format adds an `instance=…` tail.
+- **A safety check stopped one command of mine.** My first script for the by-hand cases used `rm -f` on shell variables, and Claude Code's check refused to run it. Nothing ran. I rewrote it so that no file is deleted (each case has its own log, exit-code and answer file), and did not work around the check.
+
+### Known limits
+
+- **A call cut at the limit is lost.** A call that is still running when `SHUTDOWN_GRACE_MS` runs out ends without its result, and the exit code says `1`. The resumable streams of 11.3 replay only events that were stored, so they do not bring a cut call back.
+- **A second signal skips the cleanup.** The spans still waiting are not sent, Redis is not closed and the transports are not closed. The session records stay in Redis.
+- **The count is of answers, not of handlers.** From reading the code, not from a test: a client that disconnects in the middle of a call makes its answer end, so the count drops, even if the tool is still running. Nobody is waiting for it, but a tool that is still running when the process exits is stopped with it.
+- **nginx does not read `/readyz`.** A draining instance is skipped because it refuses the connection, as the Docker test showed, not because nginx knows it is not ready. Open-source nginx has no active health checks. `/readyz` helps Compose and an orchestrator.
+- **A client with an open connection gets `503`.** It has to retry. I did not check whether the MCP client of the SDK does that for you, and I did not try Cursor or the Inspector.
+- **Outside Compose the stop timeout is yours to set.** The slowest stop is 14.5 s. An orchestrator that waits 10 s then sends `SIGKILL`, which skips the cleanup. Either raise its timeout to 15 s or more, or lower `SHUTDOWN_GRACE_MS`. Stage 13 will set both in its deploy files.
+- **There is no metric for the drain,** and no span. The log lines are the only record: how many calls were waited for, how long it took, and how many were cut.
+- **`SHUTDOWN_GRACE_MS=0` exits `1` when a call is running.** Stage 11's fast exit exited `0` then. Both cut the call.
+- **"Some connections were still open" has never been seen.** The line and the cut that goes with it are tested against a plain `node:http` server, and no real run of the server needed them.
+- **HTTP/2 was not run.** The server only speaks HTTP/1.1. The check that the code does not fail on an HTTP/2 server uses a bare `http2.createServer()` object.
+- **Not run:** stateless mode with a drain (the counter is app-wide, so I expect it to work), the stdio server (it has no drain, and a stop ends it as before), and a real MCP client reconnecting after a refusal.
+- **The Docker test needs `host.docker.internal`.** Docker Desktop resolves it. On Linux it needs an `extra_hosts` entry, which I did not add or try. The test's stand-in listens on all interfaces, so a firewall may ask you to allow it the first time.
+- **The Docker test finds the instance by its log.** It counts `POST /mcp 200` lines before and after it starts the call. That depends on the text of the request line.
+
+### New packages (12.5)
+
+None. `src/drain.ts` imports one type, `ServerType`, from `@hono/node-server`, which the project already uses. The tests import Node's own `node:http`, `node:net` and `node:http2`.
+
+### New names and terms (12.5)
+
+**The import lines.** Everything this step imports is here:
+
+```ts
+// src/drain.ts
+import type { ServerType } from '@hono/node-server';
+// test/drain.test.ts
+import { createServer as createHttp2Server } from 'node:http2';
+import http from 'node:http';
+// test/shutdown.test.ts
+import http from 'node:http';
+import net from 'node:net';
+```
+
+| Name | From | What it is | What we use it for |
+|---|---|---|---|
+| `ServerType` | `@hono/node-server` | A type: `Server \| Http2Server \| Http2SecureServer`. It is what `serve()` returns, because the library can serve HTTP/1.1, HTTP/2 and HTTP/2 over TLS. | The type of the server that `closeConnections` receives. Because it is a union, the two connection-closing methods cannot be called without looking for them first. |
+| `server.close(callback)` | `node:http` | Stops the server from accepting new connections. On Node 24 it also closes the connections that are idle at that moment. The callback runs when every connection has ended. A call already running is not touched. | Step 2 of How. `http.ts` turns the callback into a promise (`listenerClosed`) that `closeConnections` waits for. |
+| `closeIdleConnections()` | `node:http` (`http.Server` only) | Closes the connections that are not in the middle of a request, after any answer being written has been sent. | `closeConnections` calls it every 50 ms, so a connection that goes idle during the drain is closed as soon as it does. |
+| `closeAllConnections()` | `node:http` (`http.Server` only) | Closes every connection at once, including ones with an answer in progress. | The last resort of `closeConnections`, after its 1.5 second budget. |
+| `http.Agent`, `reusedSocket` | `node:http` | The client side: an `Agent` with `keepAlive: true` keeps its sockets for the next request, and `request.reusedSocket` says whether a request went out on one. | In `shutdown.test.ts`, to send a request on a connection that was already open, and to check that it really was. |
+| `net.connect` | `node:net` | Opens a raw TCP connection. | In `shutdown.test.ts`, to ask "is the port still accepting?" and read `ECONNREFUSED`. |
+| `createServer` from `node:http2` | `node:http2` | A bare HTTP/2 server object. | In `drain.test.ts`, as a server that has no `closeAllConnections`. |
+
+**Terms and names of our own:**
+
+| Term | What it is | Why it is here |
+|---|---|---|
+| **Graceful shutdown, drain** | Stopping by finishing the work in hand first. "Draining" is the waiting part. | The point of the step. |
+| **`SIGTERM`, `SIGINT`, `SIGKILL`** | Signals a process can get. `SIGTERM` is the polite request to stop (what `docker stop` and an orchestrator send). `SIGINT` is Ctrl+C. `SIGKILL` cannot be caught: the process is ended at once, with no cleanup. | We handle the first two. Docker sends the third if a stop takes too long. |
+| **Listener and connection** | The listener is the open port that accepts new connections. A connection is one client that is already talking to the server. | Stopping the listener refuses new clients but does not end the conversations that are under way. That is the difference this step relies on. |
+| **Keep-alive, idle connection** | A client may keep a connection open and send its next request on it. While nothing is being sent or answered, it is idle. | An idle connection stays open for up to 5 seconds after its last answer, which would hold a shutdown. `closeConnections` closes them. |
+| **In flight** | A request that has arrived and whose answer is not yet fully sent. | What the drain waits for. |
+| **Grace period** (`SHUTDOWN_GRACE_MS`) | How long the drain waits before it gives up and cuts what is left. | The limit that stops a drain from hanging. |
+| **`Connection: close`, `Retry-After`** | Standard HTTP headers. The first tells the client not to reuse this connection. The second says how many seconds to wait before trying again. | On the `503` that refuses a request after the signal: leave this connection, and try again in a second (that tries another instance behind a proxy). |
+| **Exit code** | The number a process ends with: `0` means it finished well, anything else means it did not. | `0` for a stop that cut nothing, `1` for one that did, so an orchestrator or a script can tell. |
+| **`stop_grace_period`** | A Compose setting: how long Docker waits after `SIGTERM` before it sends `SIGKILL`. Default 10 s. | Set to 15 s for the servers, to cover the slowest stop (14.5 s). |
+| **`createDrain()`** ([drain.ts](../../packages/server/src/drain.ts)) | Returns `{ enter, count, waitIdle }`. `enter()` counts a request and returns a function to call once when its answer is over (calling it again does nothing). `count()` is how many are in flight. `waitIdle(ms)` resolves `true` when none are, or `false` after `ms`. | The counter behind the drain. It is its own object so it can be tested without a server. |
+| **`closeConnections(server, closed, budgetMs)`** | Closes idle sockets every 50 ms until `closed` (the promise from `server.close`) resolves or the budget runs out, then cuts what is left. Resolves `true` when nothing had to be cut. | Step 7 of How. |
+| **`shutdown(signal)`** ([http.ts](../../packages/server/src/http.ts)) | The sequence in How. Called by the `SIGINT` and `SIGTERM` handlers. | The step itself. |
+| **`afterBody()`** | The helper in `http.ts` (since Stage 7) that runs a function when an answer's body has been fully sent or the client has gone. | Reused to end the count at the right moment, not when the answer merely starts. |
+| **`delayMs`** ([stub-weather.ts](../../packages/server/test/helpers/stub-weather.ts)) | A test helper field: the weather stand-in holds every good answer back this many milliseconds. | Makes a call slow without any hook in the server. |
+| **`signal()` and `exited`** ([http-server.ts](../../packages/server/test/helpers/http-server.ts)) | Test helper fields: send the server process a signal, and a promise of how it ended (exit code and signal). | So a test can send `SIGTERM` and check the exit code. |
+| **`docker/drain-test.mjs`** | The Docker test: a slow weather stand-in on the host, a call through the proxy, and a stop of the instance that runs it. | The Docker proof, like the kill test of 11.4. |
+| **`OPEN_METEO_URL`** | Where the weather tools fetch from. Already read by `create-server.ts` (the tests use it). The compose file now passes it through, defaulting to the real Open-Meteo. | Lets the Docker test point the servers at the stand-in. |
+| **`host.docker.internal`** | A name that Docker Desktop makes resolve, inside a container, to the machine running Docker. | How the containers reach the stand-in on your machine. |
+
+### Test it yourself (12.5)
+
+Use two terminal tabs for steps 5 to 12 (tab 1 runs the server, tab 2 runs `curl`), with a third (tab S) for the stand-in in step 4, on Node 24 (`nvm use 24.22.2`), from the repo root. Steps 13 to 16 use Docker and one tab. I ran the commands of every step. Steps 4 to 12 I ran from a script that wrote the server's output to files where the steps below show it in tab 1, and I did not type them into an interactive tab. Steps 13 to 16 I ran as written. You have not run any of them yet.
+
+1. **Build.** If `packages/web` stops with a Next.js security notice, run the build again: that has been the cause of the earlier "intermittent" failure, and a second run passed each time.
+   ```bash
+   pnpm build
+   ```
+2. **Run the new tests.** Expect `19 passed (19)` for the first and `56 passed (56)` for the second (the config and tracing tests together). None needs Redis:
+   ```bash
+   pnpm exec vitest run packages/server/test/drain.test.ts packages/server/test/shutdown.test.ts
+   ```
+   ```bash
+   pnpm exec vitest run packages/server/test/config.test.ts packages/server/test/tracing.test.ts
+   ```
+3. **Run the whole suite.** Expect `420 passed | 24 skipped (444)`. With Redis running and `REDIS_URL=redis://localhost:6379` set, expect `444 passed (444)`:
+   ```bash
+   pnpm test
+   ```
+4. **Tab S:** start the slow stand-in for the weather API. Every answer is held for 1 second, so a call for 4 places takes about 4 seconds. Expect `slow stand-in on 4797`:
+   ```bash
+   node -e "require('http').createServer((q,r)=>setTimeout(()=>r.writeHead(200,{'content-type':'application/json'}).end('{\"current\":{\"temperature_2m\":12.3,\"wind_speed_10m\":4.5},\"current_units\":{\"temperature_2m\":\"°C\",\"wind_speed_10m\":\"km/h\"}}'),1000)).listen(4797,'127.0.0.1',()=>console.log('slow stand-in on 4797'))"
+   ```
+5. **Tab 1:** start the server with the admin port on, pointed at the stand-in. Expect `server running on http://localhost:4785/mcp (stateful)` and `admin endpoints on http://127.0.0.1:4771 (/healthz, /readyz, /metrics)`:
+   ```bash
+   MCP_SERVER_PORT=4785 ADMIN_PORT=4771 AUTH_REQUIRED=0 SESSION_STORE=memory OPEN_METEO_URL=http://127.0.0.1:4797 pnpm start:http
+   ```
+6. **Tab 2:** set the headers and the call you will send, then open a session (expect `SID=[<a UUID>]`), then finish the handshake. `CALL` is a `get_weather_batch` for four places, with a progress token:
+   ```bash
+   H=(-H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -H 'Mcp-Protocol-Version: 2025-11-25')
+   CALL='{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_weather_batch","arguments":{"locations":[{"name":"P0","latitude":10,"longitude":20},{"name":"P1","latitude":11,"longitude":21},{"name":"P2","latitude":12,"longitude":22},{"name":"P3","latitude":13,"longitude":23}]},"_meta":{"progressToken":"p1"}}}'
+   ```
+   ```bash
+   SID=$(curl -si -X POST 'http://127.0.0.1:4785/mcp' "${H[@]}" -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}' | grep -i '^mcp-session-id:' | awk '{print $2}' | tr -d '\r'); echo "SID=[$SID]"
+   ```
+   ```bash
+   curl -s -o /dev/null -X POST 'http://127.0.0.1:4785/mcp' "${H[@]}" -H "Mcp-Session-Id: $SID" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+   ```
+7. **Tab 2:** stop the server while the call is running. This one block has to run together, because its timing matters: it starts the call in the background, sends `SIGTERM` to the server one second later, asks the two admin endpoints and the MCP port while it drains, waits for the call, and prints what the call received. Expect: `{"status":"not ready","reason":"shutting down"} [503]`, then `{"status":"ok"} [200]`, then `http 000` (the port refuses), then four `notifications/progress` messages ending in `P3 done`, then a `"result"`:
+   ```bash
+   (curl -s -N -X POST 'http://127.0.0.1:4785/mcp' "${H[@]}" -H "Mcp-Session-Id: $SID" -d "$CALL" > /tmp/mcp-12-5-call.txt &); sleep 1; kill -TERM $(lsof -ti tcp:4785 -sTCP:LISTEN); sleep 0.5
+   echo "--- /readyz while draining:"; curl -s -w ' [%{http_code}]\n' http://127.0.0.1:4771/readyz
+   echo "--- /healthz while draining:"; curl -s -w ' [%{http_code}]\n' http://127.0.0.1:4771/healthz
+   echo "--- a new connection to the MCP port:"; curl -s -m 2 -o /dev/null -w 'http %{http_code}\n' http://127.0.0.1:4785/mcp
+   sleep 4; echo "--- the call's answer:"; cat /tmp/mcp-12-5-call.txt
+   ```
+8. **Tab 1:** read what the server printed, and check how it ended. Expect these lines (with `req=…`, `session=…` and `instance=…` tails), in this order, and then the prompt back. `shutdown: all requests finished` is about 3 seconds after the `waiting up to` line. Then run the second command and expect `0`:
+   ```
+   shutdown: SIGTERM, waiting up to 8000ms for 1 request(s) in flight
+   {"type":"audit", ... "tool":"get_weather_batch", ... "outcome":"ok", "ms":4031}
+   shutdown: all requests finished after 2982ms
+   session <id> closed (0 active)
+   shutdown: done after 2984ms
+   ```
+   ```bash
+   echo $?
+   ```
+9. **A call that outlasts the limit is cut.** In tab 1 start a server that waits only half a second. In tab 2 repeat step 6 (a new server has a new session, so run the `SID` and handshake commands again; `H` and `CALL` are still set), then run the block. Expect, in tab 1, `waiting up to 500ms for 1 request(s) in flight`, `500ms is up, cutting 1 request(s) still running` and `done after 510ms, 1 request(s) cut`; in tab 2, `0` or `1` progress messages (the first comes at about 1 second) and `0` results; and `echo $?` in tab 1 gives `1`:
+   ```bash
+   SHUTDOWN_GRACE_MS=500 MCP_SERVER_PORT=4785 AUTH_REQUIRED=0 SESSION_STORE=memory OPEN_METEO_URL=http://127.0.0.1:4797 pnpm start:http
+   ```
+   ```bash
+   (curl -s -N -X POST 'http://127.0.0.1:4785/mcp' "${H[@]}" -H "Mcp-Session-Id: $SID" -d "$CALL" > /tmp/mcp-12-5-call.txt &); sleep 1; kill -INT $(lsof -ti tcp:4785 -sTCP:LISTEN); sleep 3; grep -c 'notifications/progress' /tmp/mcp-12-5-call.txt; grep -c '"result"' /tmp/mcp-12-5-call.txt
+   ```
+10. **A second signal exits at once.** Start the server as in step 5 (or without the admin port), open a new session as in step 6, and run the block. It sends `SIGINT` twice, half a second apart. In tab 1, expect `waiting up to 8000ms for 1 request(s) in flight`, then `SIGINT again, exiting now`, with no `done after` line, and `echo $?` gives `1`. In tab 1 you can also press Ctrl+C twice yourself. Tab 2 gets no `"result"`:
+    ```bash
+    (curl -s -N -X POST 'http://127.0.0.1:4785/mcp' "${H[@]}" -H "Mcp-Session-Id: $SID" -d "$CALL" > /tmp/mcp-12-5-call.txt &); sleep 1; PID=$(lsof -ti tcp:4785 -sTCP:LISTEN); kill -INT $PID; sleep 0.5; kill -INT $PID; sleep 1.5; grep -c '"result"' /tmp/mcp-12-5-call.txt
+    ```
+11. **An idle server leaves at once.** Start the server as in step 5, make no call, and send it `SIGINT` (or press Ctrl+C in tab 1). Expect `shutdown: SIGINT, no requests in flight` and `shutdown: done after 0ms`, the prompt back in well under a second (I measured 0.48 s from the signal to the end, `pnpm` included, not the 8 s of the grace period), and `echo $?` gives `0`:
+    ```bash
+    kill -INT $(lsof -ti tcp:4785 -sTCP:LISTEN)
+    ```
+12. **A bad setting stops the server.** Expect `Invalid configuration:` and `- SHUTDOWN_GRACE_MS: must be a whole number, 0 or more`, and the server does not start. It exits with `1`:
+    ```bash
+    SHUTDOWN_GRACE_MS=soon MCP_SERVER_PORT=4785 pnpm start:http
+    ```
+    Then stop the stand-in in tab S with Ctrl+C.
+13. **Docker: start the stack with the servers pointed at the stand-in.** Docker must be running and the build from step 1 must be current. The stand-in itself is started by the test in the next step, so tab S must be stopped first (it uses the same port, 4797). Expect `Healthy` for redis, issuer, server-a, server-b and proxy:
+    ```bash
+    OPEN_METEO_URL=http://host.docker.internal:4797 docker compose -f docker/compose.scale.yml up -d --wait
+    ```
+14. **Docker: run the drain test.** It starts the stand-in, makes a 4-second call through the proxy, stops the instance that runs it, and checks eight things. Expect eight `PASS` lines and `DRAIN TEST PASSED` (the output is shown under Example, from a real run). If it says the servers are not pointed at the stand-in, step 13 was run without the variable:
+    ```bash
+    node docker/drain-test.mjs
+    ```
+15. **Docker: the kill test still passes.** Bring the stack back to its normal settings (the real Open-Meteo), then run it. Expect six `PASS` lines and `KILL TEST PASSED`. You may also see a line saying a server already holds a live copy and is being restarted; that is normal:
+    ```bash
+    docker compose -f docker/compose.scale.yml up -d --wait
+    ```
+    ```bash
+    node docker/kill-test.mjs
+    ```
+16. **Docker: clean up.** `-v` also removes the issuer key:
+    ```bash
+    docker compose -f docker/compose.scale.yml down -v
+    ```
+
 ## Try it end to end
 
-Steps 12.1 to 12.4 exist so far. This section grows with each step, and the full run-through comes with 12.5. Parts 1 to 6 are 12.1, Parts 7 to 9 are 12.2, Parts 10 to 12 are 12.3 and Parts 13 to 15 are 12.4. Each step's own "Test it yourself" section has the same commands, with the reasoning around them.
+Steps 12.1 to 12.5 exist, so this is the whole of Stage 12, in the order it was built. Parts 1 to 6 are 12.1, Parts 7 to 9 are 12.2, Parts 10 to 12 are 12.3, Parts 13 to 15 are 12.4 and Parts 16 to 18 are 12.5. Each step's own "Test it yourself" section has the same commands, with the reasoning around them.
 
 Use **two terminal tabs**, or three where a part says so. Tab 1 runs the server, on Node 24 (`nvm use 24.22.2`). Tab 2 sends requests with `curl`. Run every command from the repo root. Each part says which tab to use, what to type and what you should see, and names the matching steps in [Test it yourself (12.1)](#test-it-yourself-121) or [Test it yourself (12.2)](#test-it-yourself-122).
 
-Parts 1 to 9 are 12.1 and 12.2: I ran them, and you ran them too and they work. Parts 10 to 12 are 12.3 and Parts 13 to 15 are 12.4: I ran them, and you have not yet.
+Parts 1 to 9 are 12.1 and 12.2: I ran them, and you ran them too and they work. Parts 10 to 12 are 12.3, Parts 13 to 15 are 12.4 and Parts 16 to 18 are 12.5: I ran them, and you have not yet.
 
 ### Part 1: build and run the tests (12.1 steps 1 to 4)
 
@@ -1594,4 +1933,107 @@ Docker must be running, and the build from step 59 must be current. Use one tab.
 75. **Docker: clean up.** `-v` also removes the issuer key:
     ```bash
     docker compose -f docker/compose.scale.yml -f docker/compose.tracing.yml down -v
+    ```
+
+
+### Part 16: build and run the new tests (12.5 steps 1 to 3)
+76. **Build.** If `packages/web` stops with a Next.js security notice, run the build again: that has been the cause of the earlier "intermittent" failure, and a second run passed each time.
+    ```bash
+    pnpm build
+    ```
+77. **Run the new tests.** Expect `19 passed (19)` for the first and `56 passed (56)` for the second (the config and tracing tests together). None needs Redis:
+    ```bash
+    pnpm exec vitest run packages/server/test/drain.test.ts packages/server/test/shutdown.test.ts
+    ```
+    ```bash
+    pnpm exec vitest run packages/server/test/config.test.ts packages/server/test/tracing.test.ts
+    ```
+78. **Run the whole suite.** Expect `420 passed | 24 skipped (444)`. With Redis running and `REDIS_URL=redis://localhost:6379` set, expect `444 passed (444)`:
+    ```bash
+    pnpm test
+    ```
+
+### Part 17: stopping a server that is running a call (12.5 steps 4 to 12)
+
+This part needs the build from step 76. Use three tabs: **S** runs the stand-in for the weather API, **1** runs the server and **2** runs `curl`. Auth is off here, so no token is needed. Each case starts its server in tab 1 and sends a signal from tab 2 with `kill`, which is what Ctrl+C or `docker stop` would send. A step that says "run the block" has to be pasted whole, because its timing matters.
+79. **Tab S:** start the slow stand-in for the weather API. Every answer is held for 1 second, so a call for 4 places takes about 4 seconds. Expect `slow stand-in on 4797`:
+    ```bash
+    node -e "require('http').createServer((q,r)=>setTimeout(()=>r.writeHead(200,{'content-type':'application/json'}).end('{\"current\":{\"temperature_2m\":12.3,\"wind_speed_10m\":4.5},\"current_units\":{\"temperature_2m\":\"°C\",\"wind_speed_10m\":\"km/h\"}}'),1000)).listen(4797,'127.0.0.1',()=>console.log('slow stand-in on 4797'))"
+    ```
+80. **Tab 1:** start the server with the admin port on, pointed at the stand-in. Expect `server running on http://localhost:4785/mcp (stateful)` and `admin endpoints on http://127.0.0.1:4771 (/healthz, /readyz, /metrics)`:
+    ```bash
+    MCP_SERVER_PORT=4785 ADMIN_PORT=4771 AUTH_REQUIRED=0 SESSION_STORE=memory OPEN_METEO_URL=http://127.0.0.1:4797 pnpm start:http
+    ```
+81. **Tab 2:** set the headers and the call you will send, then open a session (expect `SID=[<a UUID>]`), then finish the handshake. `CALL` is a `get_weather_batch` for four places, with a progress token:
+    ```bash
+    H=(-H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -H 'Mcp-Protocol-Version: 2025-11-25')
+    CALL='{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_weather_batch","arguments":{"locations":[{"name":"P0","latitude":10,"longitude":20},{"name":"P1","latitude":11,"longitude":21},{"name":"P2","latitude":12,"longitude":22},{"name":"P3","latitude":13,"longitude":23}]},"_meta":{"progressToken":"p1"}}}'
+    ```
+    ```bash
+    SID=$(curl -si -X POST 'http://127.0.0.1:4785/mcp' "${H[@]}" -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}' | grep -i '^mcp-session-id:' | awk '{print $2}' | tr -d '\r'); echo "SID=[$SID]"
+    ```
+    ```bash
+    curl -s -o /dev/null -X POST 'http://127.0.0.1:4785/mcp' "${H[@]}" -H "Mcp-Session-Id: $SID" -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+    ```
+82. **Tab 2:** stop the server while the call is running. This one block has to run together, because its timing matters: it starts the call in the background, sends `SIGTERM` to the server one second later, asks the two admin endpoints and the MCP port while it drains, waits for the call, and prints what the call received. Expect: `{"status":"not ready","reason":"shutting down"} [503]`, then `{"status":"ok"} [200]`, then `http 000` (the port refuses), then four `notifications/progress` messages ending in `P3 done`, then a `"result"`:
+    ```bash
+    (curl -s -N -X POST 'http://127.0.0.1:4785/mcp' "${H[@]}" -H "Mcp-Session-Id: $SID" -d "$CALL" > /tmp/mcp-12-5-call.txt &); sleep 1; kill -TERM $(lsof -ti tcp:4785 -sTCP:LISTEN); sleep 0.5
+    echo "--- /readyz while draining:"; curl -s -w ' [%{http_code}]\n' http://127.0.0.1:4771/readyz
+    echo "--- /healthz while draining:"; curl -s -w ' [%{http_code}]\n' http://127.0.0.1:4771/healthz
+    echo "--- a new connection to the MCP port:"; curl -s -m 2 -o /dev/null -w 'http %{http_code}\n' http://127.0.0.1:4785/mcp
+    sleep 4; echo "--- the call's answer:"; cat /tmp/mcp-12-5-call.txt
+    ```
+83. **Tab 1:** read what the server printed, and check how it ended. Expect these lines (with `req=…`, `session=…` and `instance=…` tails), in this order, and then the prompt back. `shutdown: all requests finished` is about 3 seconds after the `waiting up to` line. Then run the second command and expect `0`:
+    ```
+    shutdown: SIGTERM, waiting up to 8000ms for 1 request(s) in flight
+    {"type":"audit", ... "tool":"get_weather_batch", ... "outcome":"ok", "ms":4031}
+    shutdown: all requests finished after 2982ms
+    session <id> closed (0 active)
+    shutdown: done after 2984ms
+    ```
+    ```bash
+    echo $?
+    ```
+84. **A call that outlasts the limit is cut.** In tab 1 start a server that waits only half a second. In tab 2 repeat step 81 (a new server has a new session, so run the `SID` and handshake commands again; `H` and `CALL` are still set), then run the block. Expect, in tab 1, `waiting up to 500ms for 1 request(s) in flight`, `500ms is up, cutting 1 request(s) still running` and `done after 510ms, 1 request(s) cut`; in tab 2, `0` or `1` progress messages (the first comes at about 1 second) and `0` results; and `echo $?` in tab 1 gives `1`:
+    ```bash
+    SHUTDOWN_GRACE_MS=500 MCP_SERVER_PORT=4785 AUTH_REQUIRED=0 SESSION_STORE=memory OPEN_METEO_URL=http://127.0.0.1:4797 pnpm start:http
+    ```
+    ```bash
+    (curl -s -N -X POST 'http://127.0.0.1:4785/mcp' "${H[@]}" -H "Mcp-Session-Id: $SID" -d "$CALL" > /tmp/mcp-12-5-call.txt &); sleep 1; kill -INT $(lsof -ti tcp:4785 -sTCP:LISTEN); sleep 3; grep -c 'notifications/progress' /tmp/mcp-12-5-call.txt; grep -c '"result"' /tmp/mcp-12-5-call.txt
+    ```
+85. **A second signal exits at once.** Start the server as in step 80 (or without the admin port), open a new session as in step 81, and run the block. It sends `SIGINT` twice, half a second apart. In tab 1, expect `waiting up to 8000ms for 1 request(s) in flight`, then `SIGINT again, exiting now`, with no `done after` line, and `echo $?` gives `1`. In tab 1 you can also press Ctrl+C twice yourself. Tab 2 gets no `"result"`:
+    ```bash
+    (curl -s -N -X POST 'http://127.0.0.1:4785/mcp' "${H[@]}" -H "Mcp-Session-Id: $SID" -d "$CALL" > /tmp/mcp-12-5-call.txt &); sleep 1; PID=$(lsof -ti tcp:4785 -sTCP:LISTEN); kill -INT $PID; sleep 0.5; kill -INT $PID; sleep 1.5; grep -c '"result"' /tmp/mcp-12-5-call.txt
+    ```
+86. **An idle server leaves at once.** Start the server as in step 80, make no call, and send it `SIGINT` (or press Ctrl+C in tab 1). Expect `shutdown: SIGINT, no requests in flight` and `shutdown: done after 0ms`, the prompt back in well under a second (I measured 0.48 s from the signal to the end, `pnpm` included, not the 8 s of the grace period), and `echo $?` gives `0`:
+    ```bash
+    kill -INT $(lsof -ti tcp:4785 -sTCP:LISTEN)
+    ```
+87. **A bad setting stops the server.** Expect `Invalid configuration:` and `- SHUTDOWN_GRACE_MS: must be a whole number, 0 or more`, and the server does not start. It exits with `1`:
+    ```bash
+    SHUTDOWN_GRACE_MS=soon MCP_SERVER_PORT=4785 pnpm start:http
+    ```
+    Then stop the stand-in in tab S with Ctrl+C.
+
+### Part 18: the Docker stack, stopped while it runs a call (12.5 steps 13 to 16)
+
+Docker must be running, and the build from step 76 must be current. Use one tab. The stand-in of Part 17 must be stopped first, because the Docker test starts its own on the same port (4797).
+88. **Docker: start the stack with the servers pointed at the stand-in.** Docker must be running and the build from step 76 must be current. The stand-in itself is started by the test in the next step, so tab S must be stopped first (it uses the same port, 4797). Expect `Healthy` for redis, issuer, server-a, server-b and proxy:
+    ```bash
+    OPEN_METEO_URL=http://host.docker.internal:4797 docker compose -f docker/compose.scale.yml up -d --wait
+    ```
+89. **Docker: run the drain test.** It starts the stand-in, makes a 4-second call through the proxy, stops the instance that runs it, and checks eight things. Expect eight `PASS` lines and `DRAIN TEST PASSED` (the output is shown under Example, from a real run). If it says the servers are not pointed at the stand-in, step 88 was run without the variable:
+    ```bash
+    node docker/drain-test.mjs
+    ```
+90. **Docker: the kill test still passes.** Bring the stack back to its normal settings (the real Open-Meteo), then run it. Expect six `PASS` lines and `KILL TEST PASSED`. You may also see a line saying a server already holds a live copy and is being restarted; that is normal:
+    ```bash
+    docker compose -f docker/compose.scale.yml up -d --wait
+    ```
+    ```bash
+    node docker/kill-test.mjs
+    ```
+91. **Docker: clean up.** `-v` also removes the issuer key:
+    ```bash
+    docker compose -f docker/compose.scale.yml down -v
     ```
