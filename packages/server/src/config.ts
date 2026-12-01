@@ -8,6 +8,7 @@ import {
   DEFAULT_RATE_PER_MINUTE,
   parseAllowedOrigins
 } from './http-guards.js';
+import { LOG_FORMATS, LOG_LEVELS, type LogFormat, type LogLevel } from './log.js';
 
 export class ConfigError extends Error {
   constructor(readonly problems: string[]) {
@@ -54,9 +55,45 @@ const schema = z
     EVENT_STORE_MAX_EVENTS: whole.refine((n) => n >= 1, 'must be 1 or more').default(500),
     EVENT_STORE_TTL_MS: whole.refine((n) => n >= 1, 'must be 1 or more').default(5 * 60 * 1000),
     EVENT_STORE_DEBUG: z.enum(['0', '1'], { error: 'must be 0 or 1' }).default('0'),
+    LOG_FORMAT: z.enum(LOG_FORMATS, { error: 'must be text or json' }).default('text'),
+    LOG_LEVEL: z.enum(LOG_LEVELS, { error: 'must be debug, info, warn or error' }).default('info'),
+    INSTANCE_ID: z
+      .string()
+      .regex(/^[\w.-]{1,64}$/, 'must be 1 to 64 letters, digits, dots, dashes or underscores')
+      .optional(),
+    // Stage 12.2: the admin listener (health now, metrics in 12.3). Off unless ADMIN_PORT is set.
+    ADMIN_PORT: whole.refine((n) => n >= 1 && n <= 65535, 'must be between 1 and 65535').optional(),
+    ADMIN_HOST: z
+      .string()
+      .regex(/^[\w.:-]{1,253}$/, 'must be a host name or an IP address')
+      .default('127.0.0.1'),
+    // Stage 12.4: tracing is off unless an OTLP/HTTP address is given. The standard
+    // OpenTelemetry names are used on purpose, so an operator's existing knowledge applies.
+    OTEL_EXPORTER_OTLP_ENDPOINT: httpUrl
+      .refine(
+        // Checks run one after another even when an earlier one failed, so a value that is
+        // not a URL must not throw here: the check above already reports it.
+        (v) => !URL.canParse(v) || (!new URL(v).username && !new URL(v).password),
+        'must not contain a user name or password (it would end up in log lines; use OTEL_EXPORTER_OTLP_HEADERS)'
+      )
+      .optional(),
+    OTEL_SERVICE_NAME: z
+      .string()
+      .regex(/^[\w.-]{1,64}$/, 'must be 1 to 64 letters, digits, dots, dashes or underscores')
+      .default('mcp-explorer-server'),
+    OTEL_BSP_SCHEDULE_DELAY: whole.refine((n) => n >= 1, 'must be 1 or more (milliseconds)').default(5000),
+    // Stage 12.5: how long SIGTERM waits for running calls before it cuts them. 0 = do not wait.
+    SHUTDOWN_GRACE_MS: whole.default(8000),
     NODE_ENV: z.string().optional()
   })
   .superRefine((env, ctx) => {
+    if (env.ADMIN_PORT !== undefined && env.ADMIN_PORT === (env.MCP_SERVER_PORT ?? env.PORT ?? 4768)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['ADMIN_PORT'],
+        message: 'must differ from the MCP port (the admin listener is a separate port)'
+      });
+    }
     if (env.AUTH_REQUIRED === '1' && !env.ISSUER_URL) {
       ctx.addIssue({
         code: 'custom',
@@ -100,6 +137,23 @@ export type Config = {
   eventTtlMs: number;
   /** Log one line per stream event stored or replayed (no message content). */
   eventDebug: boolean;
+  /** Stage 12.1: `text` keeps today's lines (plus a key=value tail); `json` is one object per line. */
+  logFormat: LogFormat;
+  logLevel: LogLevel;
+  /** Tells instances apart in their logs. Default: the host name. */
+  instanceId?: string;
+  /** Stage 12.2: port of the admin listener (/healthz, /readyz). Undefined = no admin listener. */
+  adminPort?: number;
+  /** Where the admin listener binds. Default 127.0.0.1, so only this machine can reach it. */
+  adminHost: string;
+  /** Stage 12.4: where traces are sent (OTLP over HTTP). Undefined = tracing is off and no SDK is created. */
+  otlpEndpoint?: string;
+  /** The `service.name` that traces carry. */
+  otelServiceName: string;
+  /** How long finished spans wait before they are sent in a batch. */
+  otelBatchDelayMs: number;
+  /** Stage 12.5: how long a stop signal waits for running calls to finish. 0 = cut them at once. */
+  shutdownGraceMs: number;
 };
 
 export const MCP_PATH = '/mcp';
@@ -137,7 +191,16 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     resumableStreams: v.RESUMABLE_STREAMS === '1',
     eventMaxPerStream: v.EVENT_STORE_MAX_EVENTS,
     eventTtlMs: v.EVENT_STORE_TTL_MS,
-    eventDebug: v.EVENT_STORE_DEBUG === '1'
+    eventDebug: v.EVENT_STORE_DEBUG === '1',
+    logFormat: v.LOG_FORMAT,
+    logLevel: v.LOG_LEVEL,
+    instanceId: v.INSTANCE_ID,
+    adminPort: v.ADMIN_PORT,
+    adminHost: v.ADMIN_HOST,
+    otlpEndpoint: v.OTEL_EXPORTER_OTLP_ENDPOINT,
+    otelServiceName: v.OTEL_SERVICE_NAME,
+    otelBatchDelayMs: v.OTEL_BSP_SCHEDULE_DELAY,
+    shutdownGraceMs: v.SHUTDOWN_GRACE_MS
   };
 }
 

@@ -7,7 +7,8 @@ import { Hono, type Context } from 'hono';
 import { bearerAuth, type AuthInfo } from './auth/middleware.js';
 import { scopeGuard } from './auth/scopes.js';
 import { resourceMetadataApp } from './auth/resource-metadata.js';
-import { auditToStderr } from './audit.js';
+import { auditToStderr, type AuditSink } from './audit.js';
+import { createMetrics } from './metrics.js';
 import { createServer, type SessionState } from './create-server.js';
 import { getConnInfo } from '@hono/node-server/conninfo';
 import { loadConfigOrExit, MCP_PATH } from './config.js';
@@ -22,10 +23,24 @@ import {
   type EventBackend
 } from './event-store.js';
 import { adoptStoredState, replayInitialize } from './session-rebuild.js';
+import { configureLog, log, newRequestId, runWithContext, setContext } from './log.js';
+import { createAdminApp, startAdminServer } from './admin.js';
+import { closeConnections, createDrain } from './drain.js';
+import { startTracing, traceRequest } from './tracing.js';
 
 // Stage 10.5: every setting is read and checked once, in config.ts. A bad value
 // stops the server here with a message that names the variable.
 const config = loadConfigOrExit();
+// Stage 12.1: from here on every line goes through the logger, in the chosen format.
+configureLog({ format: config.logFormat, level: config.logLevel, instance: config.instanceId });
+// Stage 12.4: traces. Off (and no SDK is created) unless OTEL_EXPORTER_OTLP_ENDPOINT is set.
+const tracing = startTracing({
+  endpoint: config.otlpEndpoint,
+  serviceName: config.otelServiceName,
+  instance: log.settings().instance,
+  batchDelayMs: config.otelBatchDelayMs
+});
+if (tracing) log.info(`tracing on, sending spans to ${config.otlpEndpoint} as service ${config.otelServiceName}`);
 const PORT = config.port;
 const MCP_SERVER_URL = config.mcpServerUrl;
 const ISSUER_URL = config.issuerUrl;
@@ -134,14 +149,14 @@ async function makeStore(): Promise<SessionStore> {
   redis.on('error', () => {
     if (Date.now() - lastWarn > 10_000) {
       lastWarn = Date.now();
-      console.error('[mcp-demo] session store (Redis) connection problem');
+      log.warn('session store (Redis) connection problem');
     }
   });
   try {
     await redis.connect();
     await redis.ping();
   } catch {
-    console.error('Cannot reach Redis (SESSION_STORE=redis). Check REDIS_URL and that Redis is running.');
+    log.error('Cannot reach Redis (SESSION_STORE=redis). Check REDIS_URL and that Redis is running.', { bare: true });
     process.exit(1);
   }
   redisClient = redis;
@@ -173,6 +188,19 @@ const authInfoOf = (c: Context) => {
 
 const sessions = new Map<string, Session>();
 
+// Stage 12.3: the counters behind GET /metrics on the admin port. They are created
+// even when the admin port is off (a few counters cost nothing), so the hooks below
+// never have to ask whether metrics exist.
+const metrics = createMetrics({ activeSessions: () => sessions.size });
+
+// The audit log already sees every tool call that reaches a handler, so it is also
+// where tool calls are counted. Calls refused by scopeGuard never get here: they are
+// counted as 403 refusals by the request middleware.
+const audit: AuditSink = (event) => {
+  auditToStderr(event);
+  if (event.decision === 'allowed') metrics.toolCall(event.tool, event.outcome ?? 'ok', (event.ms ?? 0) / 1000);
+};
+
 async function buildSession(opts: {
   owner?: string;
   initializeParams: unknown;
@@ -181,7 +209,7 @@ async function buildSession(opts: {
 }): Promise<Session> {
   const { restore } = opts;
   const state: SessionState = restore ? structuredClone(restore.state) : {};
-  const server = createServer(state, auditToStderr);
+  const server = createServer(state, audit);
   // The event store needs this session's id, which exists only after the
   // transport has handled initialize, so it reads it from the transport later.
   let transportRef: WebStandardStreamableHTTPServerTransport | undefined;
@@ -191,7 +219,8 @@ async function buildSession(opts: {
       ? new ScopedEventStore(
           eventBackend,
           () => transportRef?.sessionId,
-          config.eventDebug ? (line) => console.error(`[mcp-demo] ${line}`) : undefined
+          config.eventDebug ? (line) => log.info(line) : undefined,
+          (kind) => metrics.streamEvent(kind)
         )
       : undefined,
     // The id only exists once the initialize request is handled, so the
@@ -201,7 +230,7 @@ async function buildSession(opts: {
       const now = Date.now();
       await store.set({ id, owner: opts.owner, state, initializeParams: opts.initializeParams, createdAt: now, lastSeen: now });
       sessions.set(id, session);
-      console.error(`[mcp-demo] session ${id} opened (${sessions.size} active)`);
+      log.info(`session ${id} opened (${sessions.size} active)`, { session: id });
     }
   });
   transportRef = transport;
@@ -213,7 +242,7 @@ async function buildSession(opts: {
     if (id && sessions.get(id) === session) {
       sessions.delete(id);
       if (!shuttingDown) store.delete(id).catch(() => {});
-      console.error(`[mcp-demo] session ${id} closed (${sessions.size} active)`);
+      log.info(`session ${id} closed (${sessions.size} active)`, { session: id });
     }
   };
   await server.connect(transport);
@@ -238,7 +267,8 @@ function rebuildSession(record: SessionRecord): Promise<Session> {
         throw error;
       }
       sessions.set(record.id, session);
-      console.error(`[mcp-demo] session ${record.id} rebuilt from the store (${sessions.size} active)`);
+      metrics.sessionRebuilt();
+      log.info(`session ${record.id} rebuilt from the store (${sessions.size} active)`, { session: record.id });
       return session;
     })().finally(() => rebuilding.delete(record.id));
     rebuilding.set(record.id, pending);
@@ -257,7 +287,7 @@ async function persistState(id: string, session: Session) {
     await store.set({ ...record, state: session.state });
     session.savedState = json;
   } catch (error) {
-    console.error(`[mcp-demo] could not save state for session ${id}:`, error instanceof Error ? error.message : error);
+    log.warn(`could not save state for session ${id}: ${error instanceof Error ? error.message : error}`, { session: id });
   }
 }
 
@@ -265,6 +295,7 @@ async function handleStateful(c: Context) {
   const sessionId = c.req.header(SESSION_HEADER);
 
   if (sessionId) {
+    setContext({ session: sessionId });
     let session = sessions.get(sessionId);
     const record = await store.get(sessionId);
     if (!record) {
@@ -284,7 +315,7 @@ async function handleStateful(c: Context) {
       session = await rebuildSession(record);
     } else if (adoptStoredState(session, record.state)) {
       // Another instance saved a newer state since this one last loaded it.
-      console.error(`[mcp-demo] session ${sessionId} state refreshed from the store`);
+      log.info(`session ${sessionId} state refreshed from the store`);
     }
     await store.touch(sessionId);
     // POST (requests), GET (server → client stream), DELETE (end session)
@@ -305,7 +336,10 @@ async function handleStateful(c: Context) {
     return jsonRpcError(c, 400, -32000, 'Missing Mcp-Session-Id: send an initialize request first');
   }
   const session = await createSession(callerOf(c), (body as { params?: unknown }).params);
-  return session.transport.handleRequest(c.req.raw, { parsedBody: body, authInfo: authInfoOf(c) });
+  const response = await session.transport.handleRequest(c.req.raw, { parsedBody: body, authInfo: authInfoOf(c) });
+  // The id exists only now; the request line logged after this carries it.
+  setContext({ session: session.transport.sessionId });
+  return response;
 }
 
 // Clients that vanish without sending DELETE would otherwise leak sessions.
@@ -315,7 +349,7 @@ async function sweepIdleSessions() {
     const record = await store.get(id);
     // No record: it expired in the store (Redis key expiry), so close the live object.
     if (!record || record.lastSeen < cutoff) {
-      console.error(`[mcp-demo] session ${id} idle for over ${SESSION_TTL_MS}ms, closing`);
+      log.info(`session ${id} idle for over ${SESSION_TTL_MS}ms, closing`, { session: id });
       void session.transport.close();
     }
   }
@@ -327,10 +361,55 @@ const app = new Hono();
 
 // Middleware runs for every request, in order. Later stages add auth (Stage 9),
 // Origin checks and rate limits (Stage 10) and tracing (Stage 12) here.
+// Stage 12.1: it also opens the request context, so every line written while this
+// request runs carries the same `req` (and the session and caller, once known).
+// Stage 12.4: it also opens the request's trace span (a no-op when tracing is off). The
+// request line is written inside the span, so it carries the span's trace and span ids.
+app.use('*', (c, next) =>
+  runWithContext({ req: newRequestId() }, () =>
+    traceRequest(
+      { method: c.req.method, path: new URL(c.req.url).pathname, headers: c.req.raw.headers },
+      async (done) => {
+        const start = Date.now();
+        const t0 = performance.now();
+        await next();
+        done(c.res.status);
+        log.info(`${c.req.method} ${new URL(c.req.url).pathname} ${c.res.status} ${Date.now() - start}ms`);
+        // Stage 12.3: one count per request, whatever the path, with method and status
+        // class as the only labels. The path is not a label: a caller can invent paths.
+        metrics.request(c.req.method, c.res.status, (performance.now() - t0) / 1000);
+      }
+    )
+  )
+);
+
+// Stage 12.5: the drain. Every request except the long-lived GET stream is counted until its
+// response body is over, so a stop signal can wait for the calls that are running. After the
+// signal a new request is refused with 503 and `Connection: close`: the server starts no new
+// work, and a refused call can be retried on another instance with nothing lost, whereas a
+// call cut half-way may have done part of its work. It sits inside the request log, so the
+// refusals are logged and counted like any other answer.
+const drain = createDrain();
 app.use('*', async (c, next) => {
-  const start = Date.now();
-  await next();
-  console.error(`[mcp-demo] ${c.req.method} ${new URL(c.req.url).pathname} ${c.res.status} ${Date.now() - start}ms`);
+  if (shuttingDown) {
+    return c.json(
+      { jsonrpc: '2.0', error: { code: -32603, message: 'Server is shutting down, retry shortly' }, id: null },
+      503,
+      { 'Retry-After': '1', Connection: 'close' }
+    );
+  }
+  // GET /mcp is the standing stream: it ends when the client or the server ends it, so it is
+  // not a call to wait for. The transports close it at the end of the shutdown.
+  if (c.req.method === 'GET' && new URL(c.req.url).pathname === MCP_PATH) return next();
+  const leave = drain.enter();
+  try {
+    await next();
+  } catch (error) {
+    leave();
+    throw error;
+  }
+  // An answer that streams (progress, then the result) is over only when its last byte is.
+  c.res = afterBody(c.res, leave);
 });
 
 // Public: a client reads this before it has a token (Stage 9.2).
@@ -371,11 +450,12 @@ app.all(MCP_PATH, (c) => (MODE === 'stateful' ? handleStateful(c) : handleStatel
 app.notFound((c) => c.body(null, 404));
 app.onError((error, c) => {
   if (error instanceof StoreUnavailableError) {
+    metrics.storeUnavailable();
     return c.json({ jsonrpc: '2.0', error: { code: -32603, message: 'Session store unavailable, retry shortly' }, id: null }, 503, {
       'Retry-After': '5'
     });
   }
-  console.error('[mcp-demo] error handling request:', error);
+  log.error('error handling request:', { err: error });
   return jsonRpcError(c, 500, -32603, 'Internal server error');
 });
 
@@ -389,26 +469,79 @@ process.env.REVIEW_TRANSPORT = 'http';
 process.env.REVIEW_REQUIRE_ROOT ??= '1';
 
 const httpServer = serve({ fetch: app.fetch, port: PORT }, () => {
-  // Safe to use console.log here, unlike the stdio entry: stdout isn't the
-  // protocol channel over HTTP. console.error kept for consistency.
-  console.error(`mcp-demo server running on http://localhost:${PORT}${MCP_PATH} (${MODE})`);
+  log.info(`mcp-demo server running on http://localhost:${PORT}${MCP_PATH} (${MODE})`, { bare: true });
 });
+
+// Stage 12.2: /healthz and /readyz on their own port, only when ADMIN_PORT is set. Readiness
+// asks Redis (PING) when sessions live there; the memory store has nothing to ask. The
+// issuer is not a check: its keys are cached, and an issuer outage must not take every
+// instance out of rotation at once (decision D7).
+if (config.adminPort) {
+  const redis = redisClient;
+  startAdminServer(
+    createAdminApp({
+      isShuttingDown: () => shuttingDown,
+      checks: redis ? [{ name: 'session store', run: () => redis.ping() }] : [],
+      metrics: { contentType: metrics.contentType, render: metrics.render }
+    }),
+    { port: config.adminPort, host: config.adminHost, paths: ['/healthz', '/readyz', '/metrics'] }
+  );
+}
 
 let sweeper: NodeJS.Timeout | undefined;
 if (MODE === 'stateful') {
   sweeper = setInterval(() => {
-    sweepIdleSessions().catch((err) => console.error('[mcp-demo] idle sweep failed:', err));
+    sweepIdleSessions().catch((err) => log.error('idle sweep failed:', { err }));
   }, SWEEP_INTERVAL_MS);
   sweeper.unref();
 }
 
-async function shutdown() {
+// Stage 12.5: stop in this order, so a call that is running is not lost to a restart:
+//   1. say "not ready" (/readyz), and stop listening: a new connection is refused;
+//   2. wait for the requests in flight, up to SHUTDOWN_GRACE_MS;
+//   3. close the sessions' standing streams (a call still running now is cut), then the
+//      sockets that are left;
+//   4. send the spans still waiting, close Redis, and exit: 0 if nothing was cut, else 1.
+// A second signal gives up waiting and exits 1 at once. The session records stay in Redis.
+const GRACE_MS = config.shutdownGraceMs;
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+async function shutdown(signal: string) {
+  if (shuttingDown) {
+    log.warn(`shutdown: ${signal} again, exiting now`);
+    process.exit(1);
+  }
   shuttingDown = true;
+  const started = Date.now();
   if (sweeper) clearInterval(sweeper);
-  httpServer.close();
-  await Promise.all([...sessions.values()].map((s) => s.transport.close()));
+  const listenerClosed = new Promise<void>((resolve) => httpServer.close(() => resolve()));
+  const running = drain.count();
+  log.info(
+    running === 0
+      ? `shutdown: ${signal}, no requests in flight`
+      : `shutdown: ${signal}, waiting up to ${GRACE_MS}ms for ${running} request(s) in flight`
+  );
+  let cut = 0;
+  if (await drain.waitIdle(GRACE_MS)) {
+    if (running > 0) log.info(`shutdown: all requests finished after ${Date.now() - started}ms`);
+  } else {
+    cut = drain.count();
+    log.warn(`shutdown: ${GRACE_MS}ms is up, cutting ${cut} request(s) still running`);
+  }
+  // Closing a session's transport ends its standing stream and cancels a call still running on it.
+  await Promise.race([Promise.all([...sessions.values()].map((s) => s.transport.close())), sleep(2000)]);
+  if (!(await closeConnections(httpServer, listenerClosed, 1500))) log.warn('shutdown: some connections were still open, closed them');
+  // Stage 12.4: send the spans still waiting in the batch (within a short budget), so the
+  // last requests before a restart are not lost. Done last: it includes the drained calls.
+  await tracing?.shutdown();
   await redisClient?.quit().catch(() => {});
-  process.exit(0);
+  log.info(`shutdown: done after ${Date.now() - started}ms${cut > 0 ? `, ${cut} request(s) cut` : ''}`);
+  process.exit(cut > 0 ? 1 : 0);
 }
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+  process.on(signal, () => {
+    shutdown(signal).catch((err) => {
+      log.error('shutdown failed:', { err });
+      process.exit(1);
+    });
+  });
+}

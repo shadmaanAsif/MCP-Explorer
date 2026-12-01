@@ -33,8 +33,91 @@ describe('loadConfig (Stage 10.5)', () => {
       resumableStreams: false,
       eventMaxPerStream: 500,
       eventTtlMs: 300_000,
-      eventDebug: false
+      eventDebug: false,
+      logFormat: 'text',
+      logLevel: 'info',
+      instanceId: undefined,
+      adminPort: undefined,
+      adminHost: '127.0.0.1',
+      otlpEndpoint: undefined,
+      otelServiceName: 'mcp-explorer-server',
+      otelBatchDelayMs: 5000,
+      shutdownGraceMs: 8000
     });
+  });
+
+  it('reads and checks the shutdown grace period (Stage 12.5)', () => {
+    expect(loadConfig({ SHUTDOWN_GRACE_MS: '2500' }).shutdownGraceMs).toBe(2500);
+    // 0 is allowed: it means "do not wait for running calls".
+    expect(loadConfig({ SHUTDOWN_GRACE_MS: '0' }).shutdownGraceMs).toBe(0);
+    // An empty value counts as not set, as for every setting.
+    expect(loadConfig({ SHUTDOWN_GRACE_MS: '' }).shutdownGraceMs).toBe(8000);
+    for (const bad of ['-1', '1.5', '8s', 'soon']) {
+      expect(problems({ SHUTDOWN_GRACE_MS: bad })).toEqual(['SHUTDOWN_GRACE_MS: must be a whole number, 0 or more']);
+    }
+  });
+
+  it('reads and checks the tracing settings (Stage 12.4)', () => {
+    const c = loadConfig({
+      OTEL_EXPORTER_OTLP_ENDPOINT: 'http://localhost:4318',
+      OTEL_SERVICE_NAME: 'my.svc',
+      OTEL_BSP_SCHEDULE_DELAY: '250'
+    });
+    expect([c.otlpEndpoint, c.otelServiceName, c.otelBatchDelayMs]).toEqual(['http://localhost:4318', 'my.svc', 250]);
+    // Off unless an endpoint is given; an empty value counts as not set (a Compose `${VAR:-}` gives one).
+    expect(loadConfig({ OTEL_EXPORTER_OTLP_ENDPOINT: '' }).otlpEndpoint).toBeUndefined();
+    expect(problems({ OTEL_EXPORTER_OTLP_ENDPOINT: 'localhost:4318' })).toEqual([
+      'OTEL_EXPORTER_OTLP_ENDPOINT: must be an http(s) URL'
+    ]);
+    // A value that is not a URL at all is reported, not thrown (the credentials check must not crash on it).
+    expect(problems({ OTEL_EXPORTER_OTLP_ENDPOINT: 'not a url' })).toEqual([
+      'OTEL_EXPORTER_OTLP_ENDPOINT: must be an http(s) URL'
+    ]);
+    expect(problems({ OTEL_SERVICE_NAME: 'two words' })).toEqual([
+      'OTEL_SERVICE_NAME: must be 1 to 64 letters, digits, dots, dashes or underscores'
+    ]);
+    expect(problems({ OTEL_BSP_SCHEDULE_DELAY: '0' })).toEqual([
+      'OTEL_BSP_SCHEDULE_DELAY: must be 1 or more (milliseconds)'
+    ]);
+  });
+
+  it('refuses a user name or password in the tracing address, and never prints it', () => {
+    const found = problems({ OTEL_EXPORTER_OTLP_ENDPOINT: 'http://user:hunter2@collector:4318' });
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatch(/^OTEL_EXPORTER_OTLP_ENDPOINT: must not contain a user name or password/);
+    expect(found.join('\n')).not.toContain('hunter2');
+    expect(found.join('\n')).not.toContain('user:');
+  });
+
+  it('reads and checks the log settings (Stage 12.1)', () => {
+    const c = loadConfig({ LOG_FORMAT: 'json', LOG_LEVEL: 'debug', INSTANCE_ID: 'server-a' });
+    expect([c.logFormat, c.logLevel, c.instanceId]).toEqual(['json', 'debug', 'server-a']);
+    expect(problems({ LOG_FORMAT: 'yaml' })).toEqual(['LOG_FORMAT: must be text or json']);
+    expect(problems({ LOG_LEVEL: 'loud' })).toEqual(['LOG_LEVEL: must be debug, info, warn or error']);
+    expect(problems({ INSTANCE_ID: 'two words' })).toEqual([
+      'INSTANCE_ID: must be 1 to 64 letters, digits, dots, dashes or underscores'
+    ]);
+    // An empty value counts as not set, like every other variable.
+    expect(loadConfig({ LOG_LEVEL: '', INSTANCE_ID: '' }).logLevel).toBe('info');
+  });
+
+  it('reads and checks the admin settings (Stage 12.2)', () => {
+    const c = loadConfig({ ADMIN_PORT: '4771', ADMIN_HOST: '0.0.0.0' });
+    expect([c.adminPort, c.adminHost]).toEqual([4771, '0.0.0.0']);
+    // Off unless a port is given; an empty value counts as not set.
+    expect(loadConfig({ ADMIN_PORT: '' }).adminPort).toBeUndefined();
+    expect(problems({ ADMIN_PORT: '0' })).toEqual(['ADMIN_PORT: must be between 1 and 65535']);
+    expect(problems({ ADMIN_PORT: '70000' })).toEqual(['ADMIN_PORT: must be between 1 and 65535']);
+    expect(problems({ ADMIN_PORT: 'abc' })).toEqual(['ADMIN_PORT: must be a whole number, 0 or more']);
+    expect(problems({ ADMIN_HOST: 'two words' })).toEqual(['ADMIN_HOST: must be a host name or an IP address']);
+  });
+
+  it('refuses an admin port equal to the MCP port, whichever variable sets it', () => {
+    const message = ['ADMIN_PORT: must differ from the MCP port (the admin listener is a separate port)'];
+    expect(problems({ ADMIN_PORT: '4768' })).toEqual(message);
+    expect(problems({ ADMIN_PORT: '5000', MCP_SERVER_PORT: '5000' })).toEqual(message);
+    expect(problems({ ADMIN_PORT: '5000', PORT: '5000' })).toEqual(message);
+    expect(problems({ ADMIN_PORT: '4768', MCP_SERVER_PORT: '5000' })).toEqual([]);
   });
 
   it('reads and checks the resumable-stream settings (Stage 11.3)', () => {

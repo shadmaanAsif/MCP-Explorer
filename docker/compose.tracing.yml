@@ -1,0 +1,39 @@
+# Stage 12.4: an overlay for compose.scale.yml. It adds a trace backend (Jaeger) and turns
+# tracing on for both servers. Use both files together:
+#
+#   docker compose -f docker/compose.scale.yml -f docker/compose.tracing.yml up -d --wait
+#   ... make some calls through the proxy (http://localhost:4790) ...
+#   open http://localhost:16686        (the Jaeger UI: pick the service mcp-explorer-server)
+#   docker compose -f docker/compose.scale.yml -f docker/compose.tracing.yml down -v
+#
+# It is a separate file on purpose: the plain scale stack (and the kill test) stay as they
+# were, tracing is off unless you ask for it, and Jaeger's image is pulled only then.
+#
+# The servers send spans over OTLP/HTTP to jaeger:4318, inside the Compose network. Only the
+# UI port is published to your Mac, so nothing else can clash with a collector you run yourself.
+# Jaeger keeps traces in memory here, so `down` forgets them.
+
+services:
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0
+    ports:
+      - "16686:16686"
+
+  server-a:
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      OTEL_SERVICE_NAME: mcp-explorer-server
+      # A shorter batch delay than the default 5 s, so a trace shows up in the UI soon after the call.
+      OTEL_BSP_SCHEDULE_DELAY: "1000"
+    depends_on:
+      jaeger:
+        condition: service_started
+
+  server-b:
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      OTEL_SERVICE_NAME: mcp-explorer-server
+      OTEL_BSP_SCHEDULE_DELAY: "1000"
+    depends_on:
+      jaeger:
+        condition: service_started
