@@ -32,7 +32,7 @@ The server can also run over stdio (`pnpm start`), which is how the Inspector an
 ## What's in the repo
 
 ```
-MCP-Workbench/
+mcp-workbench/
 ├── package.json, pnpm-workspace.yaml, tsconfig.base.json
 ├── docs/
 │   ├── connecting-clients.md      # how to connect Cursor, the Inspector, the CLI, the dashboard
