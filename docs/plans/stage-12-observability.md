@@ -1,6 +1,6 @@
 # Plan: Stage 12, observability
 
-**Phase 2, stage 4 of 5.** Branch: `22-stage-12-observability`. Status: all five steps built. 12.1 and 12.2 are tested by you and committed; 12.3, 12.4 and 12.5 are built and committed, and wait for your test runs.
+**Phase 2, stage 4 of 5.** Branch: `22-stage-12-observability`. Status: all five steps built, plus a sixth that 12.4 turned up (12.6, a proxy fix). 12.1 and 12.2 are tested by you and committed; 12.3, 12.4 and 12.5 are built and committed, and wait for your test runs; 12.6 is built and not committed.
 
 ## Goal
 
@@ -106,6 +106,7 @@ Taking the middleware's `runWithContext` out made all 8 real-server tests fail, 
 | D10 | Span names and attributes | Follow the OpenTelemetry MCP conventions: span `tools/call get_weather` (kind `SERVER`), attributes `mcp.method.name`, `gen_ai.tool.name`, `mcp.session.id`, `error.type`. The parent comes from `params._meta.traceparent` when present (SEP-414), and the HTTP request span is then a **link**; without one, the request span is the parent. Never record `gen_ai.tool.call.arguments` or `.result` (opt-in and sensitive in the spec). These conventions are **Development** status, so names can change; we pin what we used in a comment | built in 12.4; read from `open-telemetry/semantic-conventions-genai` on 2026-11-29, because opentelemetry.io now says the page moved; see the 12.4 notes |
 | D11 | Shutdown | On `SIGTERM`/`SIGINT`: readiness goes `503`, stop accepting connections, wait for in-flight requests up to `SHUTDOWN_GRACE_MS` (default 8000), then close live streams and transports, send the spans still waiting, quit Redis and exit. Exit `0` if nothing was cut, `1` if a call was cut at the limit or a second signal came. Session records stay in Redis (as in 11.2). A new request that reaches a connection that was already open after the signal is refused with `503` and `Connection: close` | built in 12.5. Docker's default stop timeout is 10 s (measured: a container that ignores `SIGTERM` took 10.3 s to stop), and the worst-case stop is longer than 8 s, so Compose sets `stop_grace_period: 15s`. See the 12.5 notes for the refusal, the exit codes and the rest |
 | D12 | stdio and stateless modes | The logger applies to stdio too (stderr only, so the protocol channel stays clean). Health, metrics, drain and traces are for the HTTP server. Stateless mode gets all of them, minus session fields | proposed; 12.2 part: the admin listener also runs in stateless mode (checked by hand, no automated test) and the stdio server has none, as it has no port |
+| D13 | Finding the servers behind the proxy | Keep nginx, but make it resolve the servers' name on every request: both servers share a network alias (`mcp-servers`), `proxy.conf` sets `resolver 127.0.0.11 valid=2s` and uses the name through a variable in `proxy_pass`. The `upstream` block and `max_fails` go. Not chosen: nginx Plus (its `resolve` parameter is paid), a restart of the proxy after every server restart (manual), and replacing nginx (a bigger change than the bug) | built in 12.6, after 12.4 turned the problem up. A server that restarted with a new address was unreachable through the proxy (`502` or `504`, 5 of 5 runs with Jaeger stopped, 1 of 1 again on this config before the fix). Now 16 of 16 kill test runs pass. See the 12.6 notes |
 
 ## Steps
 
@@ -174,6 +175,17 @@ Rewrite `shutdown()` (D11): count in-flight requests in the middleware; on the s
 - **Files.** `src/drain.ts` is new (a request counter and the socket closing, testable without a server). `src/tracing.ts` and `src/admin.ts` did not change: the flush call stays where 12.4 put it and now runs after the drain, and `admin.ts` already read `isShuttingDown` from 12.2. New: `docker/drain-test.mjs`. Changed: `docker/compose.scale.yml` (`stop_grace_period: 15s` and `OPEN_METEO_URL`), `src/http.ts`, `src/config.ts`, `.env.example`, and the test helpers.
 - **The stop timeout.** The slowest stop is the 8 s grace, plus up to 2 s to close the transports, 1.5 s for the sockets and 3 s for the trace flush: 14.5 s. Docker waits 10 s by default and then sends `SIGKILL`, so the scale stack sets `stop_grace_period: 15s`.
 - *Done when:* each condition above was met. `SIGTERM` during a running call lets it finish and the process exits `0` (tests, and Docker: a 4 s call, `docker stop` took 3.9 s); `/readyz` is `503` as soon as the signal arrives (tests, and inside the container in Docker); a call that outlasts the limit is cut and the exit code is `1`; a standing `GET` stream does not hold the drain and is closed after it (a test); a second signal exits `1` at once (a test, and by hand); the 11.4 kill test still passes. One condition changed: the held-open stream is closed after the drain, not "at the grace limit", because it is not counted as a call.
+
+**12.6 The proxy finds the servers by name on every request.** (Added after 12.5. It was not in the first plan.)
+12.4 showed that nginx looked up `server-a` and `server-b` once, at startup, and kept the addresses. A server that restarted with a different address was then unreachable through the proxy. The fix is D13.
+*Files:* `docker/proxy.conf`, `docker/compose.scale.yml`, `docker/kill-test.mjs`. No server code and no new `pnpm test` test: the check needs Docker.
+*Done when:* the kill test passes with Jaeger stopped, which failed before; it passes back to back with no wait after the restart; the proxy still sends to both servers; both servers' addresses are returned by the shared name.
+
+*Built in 12.6:*
+- **The failure was reproduced first,** on the unchanged config: Jaeger up and then stopped, then the kill test: `FAIL ... HTTP 504`.
+- **After the change:** `nginx -t` accepts the file, a lookup of `mcp-servers` from inside the proxy returns both servers, and the kill test passed 16 of 16 runs (12 with Jaeger stopped, 4 on the plain stack; 12 of the 16 without the 6-second wait).
+- **The spread is random, not strict alternation:** 8 and 2 over 10 requests, 32 and 28 over 60. Not checked: how nginx picks between the addresses.
+- **`max_fails` went with the `upstream` block.** It has no meaning without one. A stopped server leaves Docker's DNS, and a request that still reaches its old address is retried on the other server.
 
 Then the branch doc (ending with **Try it end to end** and a **Test it yourself** subsection under every step, per `constitution/planning.md`), a **New packages** table (`@prometheus-io/client` and the OpenTelemetry packages), the README row and the roadmap page.
 
@@ -280,7 +292,9 @@ With the Stage 11 proxy, a stopped instance is skipped after its first failed co
 | `src/http.ts` | all steps | Request context, in-flight count, hooks for metrics and spans, the new `shutdown()` |
 | `src/audit.ts` | 12.1, 12.3, 12.4 | Already wraps every `tools/call`: carries `req` and `trace_id`, records the metric and the tool span |
 | `src/config.ts` | all steps | `LOG_FORMAT`, `LOG_LEVEL`, `INSTANCE_ID`, `ADMIN_PORT`, `ADMIN_HOST`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `SHUTDOWN_GRACE_MS`, validated at startup like the rest |
-| `docker/compose.scale.yml` | 12.2, 12.5 | Server healthchecks and `INSTANCE_ID`; `stop_grace_period` and `OPEN_METEO_URL` |
+| `docker/compose.scale.yml` | 12.2, 12.5, 12.6 | Server healthchecks and `INSTANCE_ID`; `stop_grace_period` and `OPEN_METEO_URL`; the `mcp-servers` network alias |
+| `docker/proxy.conf` | 12.6 | The servers are found by name on every request (`resolver`, a variable in `proxy_pass`), not once at startup |
+| `docker/kill-test.mjs` | 12.6 | The 6-second wait after the restart is gone |
 | `docker/compose.tracing.yml` | new in 12.4 | An overlay: Jaeger, and the OTLP settings for both servers |
 
 ### Dependencies

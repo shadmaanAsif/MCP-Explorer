@@ -1,6 +1,6 @@
 # #22 — Stage 12: observability (`22-stage-12-observability`)
 
-**Status:** in progress. Steps 12.1 and 12.2 are built, tested by you, committed and pushed. Steps 12.3, 12.4 and 12.5 are built and committed, and wait for your test runs (see their "Test it yourself" sections). Plan: [docs/plans/stage-12-observability.md](../plans/stage-12-observability.md).
+**Status:** in progress. Steps 12.1 and 12.2 are built, tested by you, committed and pushed. Steps 12.3, 12.4 and 12.5 are built and committed, and wait for your test runs (see their "Test it yourself" sections). Step 12.6, a fix to the proxy that 12.4 turned up, is built and tested by me and not committed; it waits for your run too. Plan: [docs/plans/stage-12-observability.md](../plans/stage-12-observability.md).
 
 Stage 12 makes the server something you can **watch** (logs, health, metrics, traces) and something you can **stop cleanly**. Today its only window is plain text on stderr, with nothing that says which session a line belongs to.
 
@@ -13,6 +13,7 @@ Stage 12 makes the server something you can **watch** (logs, health, metrics, tr
 | 12.3 | `/metrics` with a fixed set of labels | Built; waiting for your test run |
 | 12.4 | OpenTelemetry traces | Built; 399 passed and 24 skipped without Redis, 423 of 423 with Redis; waiting for your test run |
 | 12.5 | Graceful shutdown | Built; 420 passed and 24 skipped without Redis, 444 of 444 with Redis; waiting for your test run |
+| 12.6 | The proxy finds the servers by name on every request (a fix found in 12.4) | Built; Docker only, no change to the server code; kill test 16 of 16 runs after the fix (it failed on the old config); waiting for your test run |
 
 ## 12.1 Structured logs with a session id
 
@@ -894,7 +895,7 @@ trace 37120e29…   divide by zero, no trace context sent: one trace, two spans
   - **Traces:** I read them back from Jaeger's `/api/v3`. A header `traceparent` through nginx was continued, a `_meta` one became the tool span's parent with a link to the request span, and a call with no context was one trace of two spans. See the example above.
   - **Log lines and spans match.** A request line's `trace_id` and `span_id` were the ids Jaeger stored for that span, and the audit line had the trace id of the `_meta` call.
   - **A stopped collector:** five more calls all answered `200`, and each server printed one short `tracing: getaddrinfo ENOTFOUND jaeger` line.
-  - **The kill test passed once with Jaeger running, and 3 of 3 on the plain stack (no overlay). With Jaeger stopped it failed in 5 of 5 runs** (`502` or `504` after the owner was stopped). The cause is the proxy and not tracing, and it is in Known limits: nginx looks up the instance names once, and stopping Jaeger freed an address that a restarted server then took.
+  - **The kill test passed once with Jaeger running, and 3 of 3 on the plain stack (no overlay). With Jaeger stopped it failed in 5 of 5 runs** (`502` or `504` after the owner was stopped). The cause is the proxy and not tracing, and it is in Known limits: nginx looks up the instance names once, and stopping Jaeger freed an address that a restarted server then took. *Fixed in [12.6](#126-the-proxy-finds-the-servers-by-name-on-every-request): the kill test passes with Jaeger stopped.*
 
 ### Known limits
 
@@ -909,7 +910,7 @@ trace 37120e29…   divide by zero, no trace context sent: one trace, two spans
 - **The exporter's own variables are not validated.** `OTEL_EXPORTER_OTLP_HEADERS`, `_TIMEOUT`, `_COMPRESSION` and the certificate settings are read by the exporter from the environment, so a mistake in them is not caught at start-up.
 - **One warning a minute, for any tracing problem.** A second kind of problem inside that minute is not printed.
 - **Not run:** Jaeger's UI in a browser (I read its API), a real MCP client that puts `traceparent` in `_meta` (I sent it by hand, and I do not know whether Cursor or the Inspector do), a collector that needs auth headers, and a stateless-mode server with tracing.
-- **Stopping Jaeger broke the proxy's failover, and the cause is nginx, not tracing.** nginx looks up `server-a` and `server-b` once, when it starts, and keeps those addresses. A restarted container is given an address from the free ones on the network. With Jaeger stopped, its address was free, and the kill test's restart of the survivor took it, so nginx kept sending to addresses that now belonged to other containers. I saw this only with Jaeger, and I did not try stopping other containers. I compared the addresses: nginx's error log showed `172.23.0.5` and `172.23.0.6`, while `server-b` was at `172.23.0.3` and `server-a` at `172.23.0.5`. Every request timed out while connecting (`504` or `502`). It is not a tracing problem, and a stopped collector does not break requests (five calls answered `200`). Restarting the proxy (`docker compose -f docker/compose.scale.yml restart proxy`) makes nginx read the names again, but I did not try it, and the kill test restarts a server itself, so it may meet the problem again. The test steps below avoid it by running the kill test **before** stopping Jaeger. A real fix needs nginx to look the names up again on its own, which I did not try.
+- **Stopping Jaeger broke the proxy's failover, and the cause is nginx, not tracing.** *Fixed in [12.6](#126-the-proxy-finds-the-servers-by-name-on-every-request); what follows is what I found in 12.4, before the fix.* nginx looks up `server-a` and `server-b` once, when it starts, and keeps those addresses. A restarted container is given an address from the free ones on the network. With Jaeger stopped, its address was free, and the kill test's restart of the survivor took it, so nginx kept sending to addresses that now belonged to other containers. I saw this only with Jaeger, and I did not try stopping other containers. I compared the addresses: nginx's error log showed `172.23.0.5` and `172.23.0.6`, while `server-b` was at `172.23.0.3` and `server-a` at `172.23.0.5`. Every request timed out while connecting (`504` or `502`). It is not a tracing problem, and a stopped collector does not break requests (five calls answered `200`). Restarting the proxy (`docker compose -f docker/compose.scale.yml restart proxy`) makes nginx read the names again, but I did not try it, and the kill test restarts a server itself, so it may meet the problem again. The test steps below avoid it by running the kill test **before** stopping Jaeger. A real fix needs nginx to look the names up again on its own, which I did not try.
 - **Jaeger v2.23 has no `/api/traces`.** Its API is under `/api/v3`, needs a time range, and answers in OTLP JSON. The overlay publishes only the UI port 16686, which serves both. Traces are kept in memory, so `down` forgets them, and the image (about 55 MB) is pulled the first time you use the overlay.
 - **The import cost** (about 50 ms) is paid by the stdio server too, because `audit.ts` imports `tracing.ts`.
 
@@ -1086,7 +1087,7 @@ Use three terminal tabs for steps 3 to 10 (tab R for the collector, tab 1 for th
     ```bash
     docker compose -f docker/compose.scale.yml -f docker/compose.tracing.yml logs --no-log-prefix server-a server-b | grep 4bf92f3577b34da6a3ce929d0e0e4736
     ```
-15. **Docker: the kill test still passes with tracing on.** Run it **before** the next step, because stopping Jaeger breaks it (see Known limits: the proxy). Expect six `PASS` lines and `KILL TEST PASSED`. You may also see a line saying a server already holds a live copy and is being restarted; that is normal:
+15. **Docker: the kill test still passes with tracing on.** (Before 12.6 this had to run before Jaeger was stopped, because stopping Jaeger broke it. It no longer does.) Expect six `PASS` lines and `KILL TEST PASSED`. You may also see a line saying a server already holds a live copy and is being restarted; that is normal:
     ```bash
     node docker/kill-test.mjs
     ```
@@ -1444,13 +1445,218 @@ Use two terminal tabs for steps 5 to 12 (tab 1 runs the server, tab 2 runs `curl
     docker compose -f docker/compose.scale.yml down -v
     ```
 
+## 12.6 The proxy finds the servers by name on every request
+
+### What
+
+A fix, not a new signal. It comes from 12.4: with Jaeger stopped, the kill test failed (`502` or `504`) in 5 of 5 runs, and the cause was the proxy. nginx looked up `server-a` and `server-b` once, when it started, and kept those addresses. A server that restarted with a different address could not be reached through the proxy any more.
+
+This step brings no new package and changes no server code. It changes three files in `docker/`:
+
+- **[`proxy.conf`](../../docker/proxy.conf)** finds the servers by name on every request, not once at startup. The `upstream` block and its `max_fails` setting are gone.
+- **[`compose.scale.yml`](../../docker/compose.scale.yml)** gives both servers one shared network alias, `mcp-servers`, so one lookup returns both addresses.
+- **[`kill-test.mjs`](../../docker/kill-test.mjs)** no longer waits 6 seconds after it restarts the owner. That wait only hid a second problem (nginx skipping a server for 5 seconds after one failure, from 11.4), which went away together with the `upstream` block.
+
+There is no new test in `pnpm test`, because the check needs Docker. The new names (`resolver`, `valid=`, a variable in `proxy_pass`, a network alias and others) are explained, with what each is for, under [New names and terms (12.6)](#new-names-and-terms-126).
+
+### How the stack fits together
+
+This is the stack that [`compose.scale.yml`](../../docker/compose.scale.yml) starts and [`proxy.conf`](../../docker/proxy.conf) fronts. Compose creates the boxes and the network between them; `proxy.conf` is only the rules inside the nginx box.
+
+```mermaid
+flowchart LR
+    C["Client<br/>localhost:4790"] -->|"published 4790:80"| P
+
+    subgraph N["Docker network, started by compose.scale.yml"]
+        P["nginx proxy<br/>round-robin"]
+        A["server-a<br/>MCP port 4768"]
+        B["server-b<br/>MCP port 4768"]
+        R[("Redis<br/>sessions")]
+        P --> A
+        P --> B
+        A --> R
+        B --> R
+    end
+```
+
+What each part is for:
+
+1. **Client to proxy.** Clients call one address, `localhost:4790`. Compose publishes the proxy's port 80 there, so the client never learns that there are two servers.
+2. **Proxy to a server.** nginx sends each new request to `server-a` or `server-b` in turn (round-robin). If the chosen one refuses, or says nothing for 2 seconds, it retries on the other (`proxy_next_upstream` with `proxy_connect_timeout 2s`).
+3. **Servers to Redis.** Both servers keep their sessions in Redis, so a session created on one is readable from the other. Without it, the retry in step 2 would land on a server that has never heard of the session.
+4. **Failover.** If `server-a` stops, the next request goes to `server-b`, which finds the session in Redis and answers. The client sees no break. `docker/kill-test.mjs` checks exactly this.
+
+Two parts are left out of the drawing to keep it readable. The **issuer** runs beside Redis and publishes the public key, so either server can check a token without sharing anything with the other. Each server's **admin port** (`127.0.0.1:4771`, for `/readyz` and `/metrics`) is only reachable from inside its own container; Compose uses `/readyz` to start the proxy only after both servers are healthy.
+
+### Why
+
+Docker gives a container an address when it starts, taken from the free ones on the network. A container that restarts can get a different one. In the 12.4 runs, stopping Jaeger freed its address, and a server that restarted took it.
+
+Here is a run on the new config. The addresses of the two servers changed while the kill test ran:
+
+| | `server-a` | `server-b` |
+|---|---|---|
+| After `up` | `172.22.0.6` | `172.22.0.5` |
+| After three kill tests | `172.22.0.5` | `172.22.0.4` |
+
+A proxy that remembered the first row would send to `.6`, where no container is any more, and to `.5`, which is now the other server. Every request that landed on `.6` waited for the connect timeout. That is what the 12.4 failure looked like (I compared the addresses then). The new config reads the addresses again instead of remembering them.
+
+### How
+
+| Piece | Before (11.4) | After (12.6) | Why |
+|---|---|---|---|
+| Where the servers are named | `upstream mcp_servers { server server-a:4768 ...; server server-b:4768 ...; }` | `set $mcp_servers http://mcp-servers:4768;` and `proxy_pass $mcp_servers;` | nginx looks up a name that is written in `proxy_pass` **as a variable** each time a request needs it. A name in an `upstream` block is looked up once, at startup. Open-source nginx cannot re-look it up (only the paid nginx Plus can), so the name moved out of the block. |
+| Who answers the lookup | not set | `resolver 127.0.0.11 valid=2s ipv6=off;` | A name in a variable needs a DNS server to ask, and nginx has none unless told. `127.0.0.11` is Docker's own. |
+| One name for both servers | none (two names) | `networks: default: aliases: [mcp-servers]` on both servers | One name that both servers answer to, so a single lookup returns both addresses and nginx still alternates between them. |
+| Skipping a failed server | `max_fails=1 fail_timeout=5s` | none | These belong to the `upstream` block. A stopped server drops out of the lookup instead, and a request that still reaches its old address is retried on the other one (`proxy_next_upstream`, unchanged). |
+| Kill test | waits 6 s after the restart | no wait | The wait only existed to hide the 5-second skip above. |
+
+What happens to one request now:
+
+1. The request reaches nginx.
+2. nginx needs the addresses of `mcp-servers`. If it has an answer less than 2 seconds old it uses that one, otherwise it asks Docker's DNS (`127.0.0.11`).
+3. Docker's DNS answers with the address of **every running container that has the alias**: `server-a` and `server-b`.
+4. nginx picks one. If it refuses, or does not answer within 2 seconds (`proxy_connect_timeout`), nginx tries the other (`proxy_next_upstream error timeout`).
+
+### Example, from a real run
+
+On the unchanged config, with Jaeger stopped, the kill test failed on the call after the owner was stopped:
+
+```
+stopping server-a ...
+FAIL  same session id still works after server-a died  (HTTP 504)
+FAIL  the home location survived
+FAIL  server-b rebuilt the session from Redis after server-a died
+FAIL  a made-up session id is still 404  (HTTP 504)
+```
+
+After the change, the lookup from inside the proxy returned both servers (the same addresses as the first row of the table above):
+
+```
+Name:	mcp-servers
+Address: 172.22.0.5
+Name:	mcp-servers
+Address: 172.22.0.6
+```
+
+And the kill test, with Jaeger stopped and the servers' addresses changing under it, passed:
+
+```
+stopping server-a ...
+PASS  same session id still works after server-a died  (HTTP 200)
+PASS  the home location survived  (Dubai: 27.5°C, wind 11.2 km/h)
+PASS  server-b rebuilt the session from Redis after server-a died
+PASS  a made-up session id is still 404  (HTTP 404)
+starting server-a again ...
+
+KILL TEST PASSED
+```
+
+### Proof
+
+- **The failure was reproduced first,** on the unchanged config in this session: Jaeger up and then stopped, then the kill test. It failed with `HTTP 504`, as in the output above.
+- **`nginx -t` accepts the new file,** and a lookup of `mcp-servers` from inside the proxy container returned both servers.
+- **The kill test passed 16 of 16 runs after the change:** 12 with Jaeger stopped (the case that failed 5 of 5 before) and 4 on the plain stack. 12 of the 16 ran without the 6-second wait, back to back. In the 11.4 runs, 1 of 6 without the wait got a `502`, so 12 clean runs is evidence and not proof.
+- **The addresses did change** during the runs (the table under Why), so the runs did meet the case the old config could not handle.
+- **Both servers still get traffic.** 20 new sessions split 8 and 12, 10 split 8 and 2, and 60 split 32 and 28 (counted from each server's `session ... opened` lines).
+- **The 12.5 drain test still passes** on the new proxy config: eight `PASS` lines, including a new request answered by the other server while one drains.
+- **Not in `pnpm test`.** The check needs Docker. I ran the commands under "Test it yourself" in order, on a fresh stack, and each gave the output described.
+
+### Known limits
+
+- **The split is random, not strict alternation.** The old `upstream` block gave 5 and 5 in turn. Now the 10-request run was 8 and 2. Over 60 it was 32 and 28. I think nginx picks among the addresses at random, but I did not read its code or check. Any instance can answer (that is Stage 11's point), so this only affects how even the load is.
+- **Up to 2 seconds of old answer.** nginx keeps an answer for `valid=2s`. In that time a request can still go to an address that has changed. If nothing is there it is refused and retried on the other server. If a different container took the address, the request may reach that one, which is not an MCP server. I did not try to hit this window on purpose.
+- **I did not see which mechanism did the work.** A stopped server should leave Docker's answer, and a request that still reaches it is retried. I did not look up the name while a server was stopped, so I cannot say which of the two carried each run.
+- **No memory of failures any more.** `max_fails` is gone. A server that is up in DNS but not answering (a hung process, not a stopped container) is tried on every request, and each try costs up to the 2-second connect timeout before the retry. This is from the config, not from a test.
+- **Docker's DNS only.** `127.0.0.11` exists inside containers on a Compose network. Another platform has a different DNS address, so `resolver` would need to change there. I ran this on Docker 24.0.6 (Docker Desktop) only.
+- **A third server needs the alias too.** The two servers get it from the shared `x-server` block, so a copy that uses the same block gets it automatically.
+- **Editing `proxy.conf` needs a proxy restart.** nginx reads the file when it starts. `docker compose -f docker/compose.scale.yml restart proxy` re-reads it. I recreated the whole stack each time and did not try the restart on its own.
+- **One proxy, no TLS.** Unchanged from 11.4. That is Stage 13.
+
+### New packages (12.6)
+
+None.
+
+### New names and terms (12.6)
+
+| Name | What it is | What it is for here |
+|---|---|---|
+| DNS | The system that turns a name such as `mcp-servers` into an IP address. | How nginx finds the servers. |
+| `resolver 127.0.0.11 valid=2s ipv6=off;` | An nginx setting that names the DNS server nginx should ask when it has to look up a name while running. | A name in a variable is looked up at request time, and nginx has no DNS server unless told. |
+| `127.0.0.11` | The address of the DNS server that Docker runs inside every container on a Compose network. | It knows the service names and aliases of the containers on that network. |
+| `valid=2s` | How long nginx keeps a DNS answer. It overrides the lifetime Docker puts on the answer. | A restarted server is found again within 2 seconds. |
+| `ipv6=off` | Tells nginx not to ask for IPv6 addresses (AAAA records). | The Compose network here has no IPv6 addresses to find, so the second lookup would only add work. |
+| `set $mcp_servers http://mcp-servers:4768;` | `set` stores a value in an nginx variable. Names of variables start with `$`. | Holds the address of the servers, so `proxy_pass` can use it. |
+| `proxy_pass $mcp_servers;` | `proxy_pass` forwards a request to the address it is given. With a variable, nginx works out the target when the request arrives. With a literal name it does so once, at startup. | The whole fix. With no path after the variable, the request path goes to the server unchanged. |
+| Network alias (`networks: default: aliases: [mcp-servers]`) | An extra DNS name for a container on a network. If several containers have the same alias, a lookup returns all their addresses. `default` is the network Compose creates. | One name for both servers, so one lookup returns both. |
+| `nslookup` | A command that asks a DNS server for the addresses of a name. It is in the `nginx:alpine` image. | The test steps use it to show what the proxy's DNS returns. |
+
+### Test it yourself (12.6)
+
+Docker must be running, and the build must be current, because the servers run the compiled code (run `pnpm build` if you have not built since your last change). Use one terminal tab, on Node 24 (`nvm use 24.22.2`), from the repo root. No server code changed, so there are no new unit tests. I ran the commands of every step, in this order, on a fresh stack.
+
+1. **Docker: start the stack with the Jaeger overlay.** Expect `Healthy` for every container (redis, issuer, both servers, jaeger and proxy):
+   ```bash
+   docker compose -f docker/compose.scale.yml -f docker/compose.tracing.yml up -d --wait
+   ```
+2. **Check that nginx accepts the new file.** Expect `syntax is ok` and `test is successful`:
+   ```bash
+   docker compose -f docker/compose.scale.yml -f docker/compose.tracing.yml exec proxy nginx -t
+   ```
+3. **Ask the proxy's DNS for the shared name, and list the servers' real addresses.** Expect two `Address:` lines under `Name: mcp-servers`, and the same two addresses as the servers have below them (the numbers differ on your machine, and the two servers may come in either order):
+   ```bash
+   docker compose -f docker/compose.scale.yml -f docker/compose.tracing.yml exec proxy nslookup mcp-servers 127.0.0.11
+   ```
+   ```bash
+   docker inspect -f '{{.Name}} {{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' docker-server-a-1 docker-server-b-1
+   ```
+4. **Both servers still get traffic.** Make a token, open 20 sessions through the proxy, then count how many each server opened. Expect the two numbers to add up to 20, with both above zero. They will not be equal (mine were 8 and 12):
+   ```bash
+   T=$(docker compose -f docker/compose.scale.yml exec -T issuer node packages/server/build/auth/issuer-cli.js token --sub alice --scope "mcp:tools weather:use" | tr -d '\r\n')
+   ```
+   ```bash
+   for i in $(seq 1 20); do curl -s -o /dev/null -X POST http://localhost:4790/mcp -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"spread","version":"0"}}}'; sleep 0.15; done
+   ```
+   ```bash
+   docker compose -f docker/compose.scale.yml logs --no-log-prefix server-a | grep -c ' opened'
+   ```
+   ```bash
+   docker compose -f docker/compose.scale.yml logs --no-log-prefix server-b | grep -c ' opened'
+   ```
+5. **Stop Jaeger.** This is the step that broke the kill test before 12.6, because the free address was taken by a restarted server:
+   ```bash
+   docker compose -f docker/compose.scale.yml -f docker/compose.tracing.yml stop jaeger
+   ```
+6. **Run the kill test three times in a row.** Expect six `PASS` lines and `KILL TEST PASSED` each time. A line saying a server already holds a live copy and is being restarted is normal. There is no wait between runs any more:
+   ```bash
+   for i in 1 2 3; do node docker/kill-test.mjs; done
+   ```
+7. **The addresses changed, and it still worked.** Run the list from step 3 again. Expect at least one address to differ from step 3. (In my run, `server-a` went from `.6` to `.5` and `server-b` from `.5` to `.4`.) This is the case the old config could not handle:
+   ```bash
+   docker inspect -f '{{.Name}} {{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' docker-server-a-1 docker-server-b-1
+   ```
+8. **The plain stack, with no overlay.** Remove the stack, start it again with only the scale file, and run the kill test. Expect `KILL TEST PASSED`:
+   ```bash
+   docker compose -f docker/compose.scale.yml -f docker/compose.tracing.yml down -v
+   ```
+   ```bash
+   docker compose -f docker/compose.scale.yml up -d --wait
+   ```
+   ```bash
+   node docker/kill-test.mjs
+   ```
+9. **Docker: clean up.** `-v` also removes the issuer key:
+   ```bash
+   docker compose -f docker/compose.scale.yml down -v
+   ```
+
 ## Try it end to end
 
-Steps 12.1 to 12.5 exist, so this is the whole of Stage 12, in the order it was built. Parts 1 to 6 are 12.1, Parts 7 to 9 are 12.2, Parts 10 to 12 are 12.3, Parts 13 to 15 are 12.4 and Parts 16 to 18 are 12.5. Each step's own "Test it yourself" section has the same commands, with the reasoning around them.
+Steps 12.1 to 12.6 exist, so this is the whole of Stage 12, in the order it was built. Parts 1 to 6 are 12.1, Parts 7 to 9 are 12.2, Parts 10 to 12 are 12.3, Parts 13 to 15 are 12.4, Parts 16 to 18 are 12.5 and Part 19 is 12.6. Each step's own "Test it yourself" section has the same commands, with the reasoning around them.
 
 Use **two terminal tabs**, or three where a part says so. Tab 1 runs the server, on Node 24 (`nvm use 24.22.2`). Tab 2 sends requests with `curl`. Run every command from the repo root. Each part says which tab to use, what to type and what you should see, and names the matching steps in [Test it yourself (12.1)](#test-it-yourself-121) or [Test it yourself (12.2)](#test-it-yourself-122).
 
-Parts 1 to 9 are 12.1 and 12.2: I ran them, and you ran them too and they work. Parts 10 to 12 are 12.3, Parts 13 to 15 are 12.4 and Parts 16 to 18 are 12.5: I ran them, and you have not yet.
+Parts 1 to 9 are 12.1 and 12.2: I ran them, and you ran them too and they work. Parts 10 to 12 are 12.3, Parts 13 to 15 are 12.4, Parts 16 to 18 are 12.5 and Part 19 is 12.6: I ran them, and you have not yet.
 
 ### Part 1: build and run the tests (12.1 steps 1 to 4)
 
@@ -1916,7 +2122,7 @@ Docker must be running, and the build from step 59 must be current. Use one tab.
     ```bash
     docker compose -f docker/compose.scale.yml -f docker/compose.tracing.yml logs --no-log-prefix server-a server-b | grep 4bf92f3577b34da6a3ce929d0e0e4736
     ```
-73. **Docker: the kill test still passes with tracing on.** Run it **before** the next step, because stopping Jaeger breaks it (see Known limits: the proxy). Expect six `PASS` lines and `KILL TEST PASSED`. You may also see a line saying a server already holds a live copy and is being restarted; that is normal:
+73. **Docker: the kill test still passes with tracing on.** (Before 12.6 this had to run before Jaeger was stopped, because stopping Jaeger broke it. It no longer does.) Expect six `PASS` lines and `KILL TEST PASSED`. You may also see a line saying a server already holds a live copy and is being restarted; that is normal:
     ```bash
     node docker/kill-test.mjs
     ```
@@ -2034,6 +2240,64 @@ Docker must be running, and the build from step 76 must be current. Use one tab.
     node docker/kill-test.mjs
     ```
 91. **Docker: clean up.** `-v` also removes the issuer key:
+    ```bash
+    docker compose -f docker/compose.scale.yml down -v
+    ```
+
+### Part 19: the proxy after a server's address changes (12.6 steps 1 to 9)
+
+Docker must be running, and the build from step 76 must be current. Use one tab. This is the case that failed in 12.4: Jaeger is stopped, and the servers restart with new addresses.
+92. **Docker: start the stack with the Jaeger overlay.** Expect `Healthy` for every container:
+    ```bash
+    docker compose -f docker/compose.scale.yml -f docker/compose.tracing.yml up -d --wait
+    ```
+93. **Check that nginx accepts the new file.** Expect `syntax is ok` and `test is successful`:
+    ```bash
+    docker compose -f docker/compose.scale.yml -f docker/compose.tracing.yml exec proxy nginx -t
+    ```
+94. **Ask the proxy's DNS for the shared name, and list the servers' real addresses.** Expect two `Address:` lines under `Name: mcp-servers`, matching the two servers' addresses (the numbers differ on your machine):
+    ```bash
+    docker compose -f docker/compose.scale.yml -f docker/compose.tracing.yml exec proxy nslookup mcp-servers 127.0.0.11
+    ```
+    ```bash
+    docker inspect -f '{{.Name}} {{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' docker-server-a-1 docker-server-b-1
+    ```
+95. **Both servers still get traffic.** Make a token, open 20 sessions, then count how many each server opened. Expect two numbers that add up to 20, both above zero, not equal (mine were 8 and 12):
+    ```bash
+    T=$(docker compose -f docker/compose.scale.yml exec -T issuer node packages/server/build/auth/issuer-cli.js token --sub alice --scope "mcp:tools weather:use" | tr -d '\r\n')
+    ```
+    ```bash
+    for i in $(seq 1 20); do curl -s -o /dev/null -X POST http://localhost:4790/mcp -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"spread","version":"0"}}}'; sleep 0.15; done
+    ```
+    ```bash
+    docker compose -f docker/compose.scale.yml logs --no-log-prefix server-a | grep -c ' opened'
+    ```
+    ```bash
+    docker compose -f docker/compose.scale.yml logs --no-log-prefix server-b | grep -c ' opened'
+    ```
+96. **Stop Jaeger.** Its address becomes free, and a restarted server can take it:
+    ```bash
+    docker compose -f docker/compose.scale.yml -f docker/compose.tracing.yml stop jaeger
+    ```
+97. **Run the kill test three times in a row.** Expect six `PASS` lines and `KILL TEST PASSED` each time, with no wait between runs. A line saying a server already holds a live copy and is being restarted is normal:
+    ```bash
+    for i in 1 2 3; do node docker/kill-test.mjs; done
+    ```
+98. **The addresses changed, and it still worked.** Run the list from step 94 again. Expect at least one address to differ from step 94:
+    ```bash
+    docker inspect -f '{{.Name}} {{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' docker-server-a-1 docker-server-b-1
+    ```
+99. **The plain stack, with no overlay.** Expect `KILL TEST PASSED`:
+    ```bash
+    docker compose -f docker/compose.scale.yml -f docker/compose.tracing.yml down -v
+    ```
+    ```bash
+    docker compose -f docker/compose.scale.yml up -d --wait
+    ```
+    ```bash
+    node docker/kill-test.mjs
+    ```
+100. **Docker: clean up.** `-v` also removes the issuer key:
     ```bash
     docker compose -f docker/compose.scale.yml down -v
     ```

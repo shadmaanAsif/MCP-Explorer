@@ -123,9 +123,9 @@ flowchart TB
         direction LR
         C1["11.1<br/>Session store<br/>interface"] --> C2["11.2<br/>Redis store"] --> C3["11.3<br/>Resumable streams<br/>Last-Event-ID"] --> C4["11.4<br/>Two instances<br/>behind a proxy"]
     end
-    subgraph S12["Stage 12 - Observability (in progress, all five steps built)"]
+    subgraph S12["Stage 12 - Observability (in progress, all steps built)"]
         direction LR
-        D1["12.1<br/>Structured logs<br/>with session id"] --> D2["12.2<br/>Health and<br/>readiness"] --> D3["12.3<br/>Metrics"] --> D4["12.4<br/>OpenTelemetry<br/>traces"] --> D5["12.5<br/>Graceful<br/>shutdown"]
+        D1["12.1<br/>Structured logs<br/>with session id"] --> D2["12.2<br/>Health and<br/>readiness"] --> D3["12.3<br/>Metrics"] --> D4["12.4<br/>OpenTelemetry<br/>traces"] --> D5["12.5<br/>Graceful<br/>shutdown"] --> D6["12.6<br/>Proxy finds<br/>servers by name"]
     end
     subgraph S13["Stage 13 - Containerize and deploy (planned)"]
         direction LR
@@ -137,7 +137,7 @@ flowchart TB
     classDef planned fill:#e0e7ff,stroke:#6366f1,color:#312e81
     class A1,A2,A3,A4,A5,B1,B2,B3,B4,B5 built
     class C1,C2,C3,C4 current
-    class D1,D2,D3,D4,D5,E1,E2,E3,E4,E5 planned
+    class D1,D2,D3,D4,D5,D6,E1,E2,E3,E4,E5 planned
 ```
 
 **Phase 3: Build the client.** Its steps are written when Phase 2 ends, so only the stages are shown.
@@ -205,7 +205,7 @@ flowchart LR
 | **9. Authentication** · [plan](docs/plans/stage-9-authentication.md) | `17-stage-9-authentication` | The server is an OAuth 2.1 *resource server*: validate tokens, say how to get one. | 9.1 local token issuer · 9.2 protected-resource metadata · 9.3 bearer middleware · 9.4 client sends the token · 9.5 tests and docs |
 | **10. Authorization and hardening** · [plan](docs/plans/stage-10-authorization-hardening.md) | `20-stage-10-authorization-hardening` | What each caller may do, and a record of what they did. | 10.1 scopes per tool · 10.2 `Origin` check · 10.3 rate and size limits · 10.4 audit log · 10.5 validated config and secrets |
 | **11. Persistence and scaling** · [plan](docs/plans/stage-11-persistence-scaling.md) | `21-stage-11-persistence-scaling` | Sessions outside the process, so restarts and several instances work. | 11.1 session store interface · 11.2 Redis store · 11.3 resumable streams (`Last-Event-ID`) · 11.4 two instances behind a proxy |
-| **12. Observability** · [plan](docs/plans/stage-12-observability.md) | `22-stage-12-observability` | See the server in production and stop it cleanly. | 12.1 structured logs with a session id · 12.2 health and readiness · 12.3 metrics · 12.4 OpenTelemetry traces · 12.5 graceful shutdown |
+| **12. Observability** · [plan](docs/plans/stage-12-observability.md) | `22-stage-12-observability` | See the server in production and stop it cleanly. | 12.1 structured logs with a session id · 12.2 health and readiness · 12.3 metrics · 12.4 OpenTelemetry traces · 12.5 graceful shutdown · 12.6 proxy finds the servers by name (a fix found in 12.4) |
 | **13. Containerize and deploy** | `NN-stage-13-containerize-deploy` | Ship it, update it, roll it back. | 13.1 Dockerfile · 13.2 env config · 13.3 gateway with TLS and no SSE buffering · 13.4 CD pipeline · 13.5 tool versioning policy |
 
 Side branches that may come up during Phase 2 (not stages): background checks (start, then fetch the result) for clients with short timeouts; npm package prep for the stdio server.
@@ -219,4 +219,4 @@ Side branches that may come up during Phase 2 (not stages): background checks (s
 
 Stages, in order, with steps to be written when Phase 2 ends: **14** a client library (reconnect, the `401` flow) · **15** an LLM agent loop that calls tools · **16** client features (roots, sampling, elicitation) · **17** several servers at once · **18** the web UI on top of the library.
 
-**Where we are:** Phase 1 is done: Stages 1–8 are merged (Stage 8 on #16, 145 tests), along with side explorations #2, #3 and #6–#9. Phase 2 is in progress: Stages 9, 10 and 11 are merged (#18, #20 and #21), and Stage 12 is in progress: its plan is written, 12.1 (structured logs), 12.2 (health and readiness), 12.3 (metrics), 12.4 (traces) and 12.5 (graceful shutdown) are built and committed. Phases 2 and 3 are the plan, not a promise of exact detail.
+**Where we are:** Phase 1 is done: Stages 1–8 are merged (Stage 8 on #16, 145 tests), along with side explorations #2, #3 and #6–#9. Phase 2 is in progress: Stages 9, 10 and 11 are merged (#18, #20 and #21), and Stage 12 is in progress: its plan is written, 12.1 (structured logs), 12.2 (health and readiness), 12.3 (metrics), 12.4 (traces) and 12.5 (graceful shutdown) are built and committed, and 12.6 (a proxy fix that 12.4 turned up) is built. Phases 2 and 3 are the plan, not a promise of exact detail.
