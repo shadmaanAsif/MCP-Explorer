@@ -131,12 +131,10 @@ try {
   console.log(`starting ${owner} again ...`);
   const before = listening(owner);
   compose('start', owner);
-  // Leave the stack ready for the next run. The owner must be listening again, and
-  // nginx skips a server for 5 s after a failed attempt (max_fails=1 fail_timeout=5s
-  // in proxy.conf). Without the wait, a run started right away that stops the other
-  // instance finds no usable one and gets a 502.
+  // Leave the stack ready for the next run: the owner must be listening again. No further
+  // wait is needed. The proxy looks the servers up by name on every request (proxy.conf), so
+  // it finds the restarted one at once, even if it came back with a different address.
   await waitListening(owner, before);
-  await new Promise((r) => setTimeout(r, 6000));
 }
 
 console.log(failed ? '\nKILL TEST FAILED' : '\nKILL TEST PASSED');

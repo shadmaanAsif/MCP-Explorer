@@ -47,6 +47,13 @@ x-server: &server
   # A stop can take SHUTDOWN_GRACE_MS (8 s) + closing the streams (up to 2 s) + the sockets (up to
   # 1.5 s) + the trace flush (up to 3 s), so 15 s leaves room and the server never gets killed mid-drain.
   stop_grace_period: 15s
+  # Both servers also answer to the name `mcp-servers`. Docker's DNS returns the address of every
+  # running container that has this alias, so the proxy can look the name up again and again and
+  # always get the current addresses, even after a restart gave a server a new one (see proxy.conf).
+  networks:
+    default:
+      aliases:
+        - mcp-servers
   healthcheck:
     # wget exits 1 on a 503 as well as on a refused connection, so Redis being away makes it unhealthy.
     test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4771/readyz"]
