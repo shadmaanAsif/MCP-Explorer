@@ -75,6 +75,7 @@ Every branch gets a global sequence number, and every numbered branch has its ow
 | 21 | [`21-stage-11-persistence-scaling`](docs/branches/21-stage-11-persistence-scaling.md) | Stage 11: session store, Redis, resumable streams and two instances behind a proxy. |
 | 22 | [`22-stage-12-observability`](docs/branches/22-stage-12-observability.md) | Stage 12: structured logs, health and readiness, metrics, traces and graceful shutdown (all five steps built). |
 | 23 | [`23-rename-project`](docs/branches/23-rename-project.md) | Rename to MCP Workbench (packages, scripts, dashboard title, tracing service name). No behaviour change. |
+| 24 | [`24-bump-next`](docs/branches/24-bump-next.md) | Bump Next.js to 16.4.6 so the web build stops failing the security check. No behaviour change. |
 
 > **Branch numbering:** every new branch — a numbered stage or a side exploration — gets the next global sequence number (`NN-description`), so the branch list alone shows true creation order, not just which stages happen to be numbered. `stage-1-basic-server` and `explore-mcp-client` predate the convention (they are #1 and #2) and keep their original names. #3 turned out to be a side exploration rather than Stage 2, which is why the counter is global and does not reserve numbers for stages in advance. Adding a branch means adding its file in `docs/branches/` and a row to the table above.
 
