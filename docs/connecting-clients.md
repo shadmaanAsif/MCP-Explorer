@@ -75,7 +75,7 @@ Set *Transport Type* to `Streamable HTTP` and *URL* to `http://localhost:4768/mc
     "mcp-demo": {
       "type": "stdio",
       "command": "node",
-      "args": ["/absolute/path/to/MCP-Explorer/packages/server/build/index.js"]
+      "args": ["/absolute/path/to/mcp-workbench/packages/server/build/index.js"]
     }
   }
 }
@@ -138,7 +138,7 @@ The web dashboard reconnects by itself after a server restart (it drops its stal
      "mcpServers": {
        "mcp-demo-review": {
          "command": "node",
-         "args": ["/absolute/path/to/MCP-Explorer/packages/server/build/index.js"],
+         "args": ["/absolute/path/to/mcp-workbench/packages/server/build/index.js"],
          "env": { "REVIEW_ROOT": "/absolute/path/to/this/project" }
        }
      }

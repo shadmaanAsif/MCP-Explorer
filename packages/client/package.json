@@ -1,5 +1,5 @@
 {
-  "name": "@mcp-explorer/client",
+  "name": "@mcp-workbench/client",
   "version": "0.1.0",
   "description": "A minimal custom MCP client for testing the server package.",
   "type": "module",

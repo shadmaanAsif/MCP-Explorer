@@ -1,8 +1,8 @@
-# MCP Explorer
+# MCP Workbench
 
 A hands-on project for learning **MCP (Model Context Protocol)** by building both halves of the protocol ourselves — a server, then a client — one small, understandable step at a time.
 
-> This README is also published as a browsable page: **[MCP Explorer](https://claude.ai/code/artifact/2ac1d88f-d347-40a2-ac23-1febc68554d0)**. It mirrors everything here — keep both in sync as the plan changes.
+> This README is also published as a browsable page: **[MCP Workbench](https://claude.ai/code/artifact/2ac1d88f-d347-40a2-ac23-1febc68554d0)**. It mirrors everything here — keep both in sync as the plan changes.
 
 ## What is MCP?
 
@@ -32,7 +32,7 @@ The server can also run over stdio (`pnpm start`), which is how the Inspector an
 ## What's in the repo
 
 ```
-MCP-Explorer/
+mcp-workbench/
 ├── package.json, pnpm-workspace.yaml, tsconfig.base.json
 ├── docs/
 │   ├── connecting-clients.md      # how to connect Cursor, the Inspector, the CLI, the dashboard
@@ -41,9 +41,9 @@ MCP-Explorer/
 │   └── plans/                     # detailed plan for the next stage
 ├── constitution/                  # longer project guidance, read on demand
 └── packages/
-    ├── server/    # @mcp-explorer/server — tools, resources, prompts; stdio and HTTP entry points
-    ├── client/    # @mcp-explorer/client — a minimal client built from scratch
-    └── web/       # @mcp-explorer/web    — Next.js dashboard that runs the server's tools
+    ├── server/    # @mcp-workbench/server — tools, resources, prompts; stdio and HTTP entry points
+    ├── client/    # @mcp-workbench/client — a minimal client built from scratch
+    └── web/       # @mcp-workbench/web    — Next.js dashboard that runs the server's tools
 ```
 
 ## Branch history
@@ -74,6 +74,7 @@ Every branch gets a global sequence number, and every numbered branch has its ow
 | 20 | [`20-stage-10-authorization-hardening`](docs/branches/20-stage-10-authorization-hardening.md) | Stage 10: scopes per tool and session owner, `Origin` check, rate and size limits, audit log, and a validated config that stops the server on a bad value. |
 | 21 | [`21-stage-11-persistence-scaling`](docs/branches/21-stage-11-persistence-scaling.md) | Stage 11: session store, Redis, resumable streams and two instances behind a proxy. |
 | 22 | [`22-stage-12-observability`](docs/branches/22-stage-12-observability.md) | Stage 12: structured logs, health and readiness, metrics, traces and graceful shutdown (all five steps built). |
+| 23 | [`23-rename-project`](docs/branches/23-rename-project.md) | Rename to MCP Workbench (packages, scripts, dashboard title, tracing service name). No behaviour change. |
 
 > **Branch numbering:** every new branch — a numbered stage or a side exploration — gets the next global sequence number (`NN-description`), so the branch list alone shows true creation order, not just which stages happen to be numbered. `stage-1-basic-server` and `explore-mcp-client` predate the convention (they are #1 and #2) and keep their original names. #3 turned out to be a side exploration rather than Stage 2, which is why the counter is global and does not reserve numbers for stages in advance. Adding a branch means adding its file in `docs/branches/` and a row to the table above.
 

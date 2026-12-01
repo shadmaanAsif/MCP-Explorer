@@ -80,7 +80,7 @@ const schema = z
     OTEL_SERVICE_NAME: z
       .string()
       .regex(/^[\w.-]{1,64}$/, 'must be 1 to 64 letters, digits, dots, dashes or underscores')
-      .default('mcp-explorer-server'),
+      .default('mcp-workbench-server'),
     OTEL_BSP_SCHEDULE_DELAY: whole.refine((n) => n >= 1, 'must be 1 or more (milliseconds)').default(5000),
     // Stage 12.5: how long SIGTERM waits for running calls before it cuts them. 0 = do not wait.
     SHUTDOWN_GRACE_MS: whole.default(8000),

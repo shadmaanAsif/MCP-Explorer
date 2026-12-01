@@ -226,7 +226,7 @@ importers:
 
   packages/web:
     dependencies:
-      '@mcp-explorer/client':
+      '@mcp-workbench/client':
         specifier: workspace:*
         version: link:../client
       '@modelcontextprotocol/sdk':

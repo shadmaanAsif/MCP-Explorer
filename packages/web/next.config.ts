@@ -8,7 +8,7 @@ const nextConfig: NextConfig = {
   // @modelcontextprotocol/sdk uses child_process.spawn for the stdio
   // transport — keep it (and this package's own client) out of server-side
   // bundling rather than letting the bundler try to trace through it.
-  serverExternalPackages: ['@modelcontextprotocol/sdk', '@mcp-explorer/client']
+  serverExternalPackages: ['@modelcontextprotocol/sdk', '@mcp-workbench/client']
 };
 
 export default nextConfig;

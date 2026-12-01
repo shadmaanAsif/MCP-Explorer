@@ -1,7 +1,7 @@
 {
-  "name": "@mcp-explorer/web",
+  "name": "@mcp-workbench/web",
   "version": "0.1.0",
-  "description": "A minimal browser GUI for the MCP server, built on top of @mcp-explorer/client — Next.js + React, driven by Server Components and Server Actions.",
+  "description": "A minimal browser GUI for the MCP server, built on top of @mcp-workbench/client — Next.js + React, driven by Server Components and Server Actions.",
   "type": "module",
   "scripts": {
     "dev": "node scripts/next.mjs dev",
@@ -9,7 +9,7 @@
     "start": "node scripts/next.mjs start"
   },
   "dependencies": {
-    "@mcp-explorer/client": "workspace:*",
+    "@mcp-workbench/client": "workspace:*",
     "@modelcontextprotocol/sdk": "^1.30.0",
     "next": "^16.3.6",
     "react": "^19.3.0",
