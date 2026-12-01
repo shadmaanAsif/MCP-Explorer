@@ -1,7 +1,7 @@
 {
-  "name": "@mcp-explorer/server",
+  "name": "@mcp-workbench/server",
   "version": "0.1.0",
-  "description": "The MCP server half of mcp-explorer.",
+  "description": "The MCP server half of mcp-workbench.",
   "type": "module",
   "main": "build/index.js",
   "scripts": {

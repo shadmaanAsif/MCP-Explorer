@@ -4,7 +4,7 @@ This file is auto-loaded into every session working in this repo. Keep it short 
 
 ## What this project is
 
-`mcp-explorer` — a learning project for building both halves of the Model Context Protocol (a server, then a client), one understood branch at a time. Full context lives in [README.md](README.md) and the published roadmap artifact linked from it — read those for the actual project narrative, not this file.
+`mcp-workbench` — a learning project for building both halves of the Model Context Protocol (a server, then a client), one understood branch at a time. Full context lives in [README.md](README.md) and the published roadmap artifact linked from it — read those for the actual project narrative, not this file.
 
 ## Always follow these (cheap to keep loaded, expensive to get wrong)
 

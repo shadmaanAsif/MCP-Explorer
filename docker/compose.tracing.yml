@@ -3,7 +3,7 @@
 #
 #   docker compose -f docker/compose.scale.yml -f docker/compose.tracing.yml up -d --wait
 #   ... make some calls through the proxy (http://localhost:4790) ...
-#   open http://localhost:16686        (the Jaeger UI: pick the service mcp-explorer-server)
+#   open http://localhost:16686        (the Jaeger UI: pick the service mcp-workbench-server)
 #   docker compose -f docker/compose.scale.yml -f docker/compose.tracing.yml down -v
 #
 # It is a separate file on purpose: the plain scale stack (and the kill test) stay as they
@@ -22,7 +22,7 @@ services:
   server-a:
     environment:
       OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
-      OTEL_SERVICE_NAME: mcp-explorer-server
+      OTEL_SERVICE_NAME: mcp-workbench-server
       # A shorter batch delay than the default 5 s, so a trace shows up in the UI soon after the call.
       OTEL_BSP_SCHEDULE_DELAY: "1000"
     depends_on:
@@ -32,7 +32,7 @@ services:
   server-b:
     environment:
       OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
-      OTEL_SERVICE_NAME: mcp-explorer-server
+      OTEL_SERVICE_NAME: mcp-workbench-server
       OTEL_BSP_SCHEDULE_DELAY: "1000"
     depends_on:
       jaeger:

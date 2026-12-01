@@ -43,7 +43,7 @@ import { toolLabel } from './metrics.js';
 //   `traceparent`, unprefixed), and the ambient context is attached as a link.
 // Deliberately NOT recorded: gen_ai.tool.call.arguments and gen_ai.tool.call.result (opt-in in
 // the conventions and sensitive), the client address and the caller's `sub`.
-const TRACER_NAME = 'mcp-explorer-server';
+const TRACER_NAME = 'mcp-workbench-server';
 
 export type TracingOptions = {
   /** OTLP/HTTP address, e.g. `http://localhost:4318`. `/v1/traces` is added. */

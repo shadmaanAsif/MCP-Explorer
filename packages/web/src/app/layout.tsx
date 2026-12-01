@@ -3,7 +3,7 @@ import type { ReactNode } from 'react';
 import './globals.css';
 
 export const metadata: Metadata = {
-  title: 'MCP Explorer — Dashboard'
+  title: 'MCP Workbench — Dashboard'
 };
 
 export default function RootLayout({ children }: { children: ReactNode }) {

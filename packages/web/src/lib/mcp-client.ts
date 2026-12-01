@@ -1,5 +1,5 @@
 import 'server-only';
-import { connectToServer } from '@mcp-explorer/client';
+import { connectToServer } from '@mcp-workbench/client';
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 
 // Caches the in-flight *promise*, not just the resolved client, on

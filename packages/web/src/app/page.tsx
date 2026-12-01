@@ -16,7 +16,7 @@ export default async function Page() {
     if ((err as Error).name === 'AuthRequiredError') {
       return (
         <main>
-          <h1>MCP Explorer — Dashboard</h1>
+          <h1>MCP Workbench — Dashboard</h1>
           <h2>The server needs a token</h2>
           <p>{(err as Error).message}</p>
           <p>
@@ -51,9 +51,9 @@ async function Dashboard() {
 
   return (
     <main>
-      <h1>MCP Explorer — Dashboard</h1>
+      <h1>MCP Workbench — Dashboard</h1>
       <p>
-        A GUI over the MCP server, driven by <code>@mcp-explorer/client</code>. Fills in a form
+        A GUI over the MCP server, driven by <code>@mcp-workbench/client</code>. Fills in a form
         per tool from its live schema.
       </p>
 

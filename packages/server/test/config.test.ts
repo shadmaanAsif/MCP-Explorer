@@ -40,7 +40,7 @@ describe('loadConfig (Stage 10.5)', () => {
       adminPort: undefined,
       adminHost: '127.0.0.1',
       otlpEndpoint: undefined,
-      otelServiceName: 'mcp-explorer-server',
+      otelServiceName: 'mcp-workbench-server',
       otelBatchDelayMs: 5000,
       shutdownGraceMs: 8000
     });
